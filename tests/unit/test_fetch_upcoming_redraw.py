@@ -165,6 +165,21 @@ class TestRedrawRelease:
         for predicate in ("m.league_id = %s", "m.match_date BETWEEN %s AND %s", "m.match_date < NOW()"):
             assert predicate in fu.UNPROVEN_REDRAWS_SQL and predicate in fu.DROPPED_CANDIDATES_SQL
 
+    def test_both_candidate_reads_are_one_league_one_window_kickoff_past(self):
+        """The whole WHERE of each read, in order, so nothing can sit between the predicates: a substring check
+        also passes "(m.league_id = %s OR TRUE)". The writes these reads feed carry no league predicate of their
+        own; what a lost one does to another league's rows is shown against a real Postgres
+        (test_fetch_upcoming_redraw_pg.py: a finished UFC card never stamps / cancels another league's row)."""
+        assert _flat(fu.DROPPED_CANDIDATES_SQL).endswith(
+            "FROM matches m WHERE m.league_id = %s AND m.status = 'scheduled' AND m.match_date BETWEEN %s AND %s "
+            "AND m.match_date < NOW() ORDER BY m.match_date, m.id"
+        )
+        assert _flat(fu.UNPROVEN_REDRAWS_SQL).endswith(
+            "FROM matches m WHERE m.league_id = %s AND m.match_date BETWEEN %s AND %s AND m.match_date < NOW() AND "
+            + fu.REDRAW_RELEASE_SQL.format(t="m")
+            + f" AND m.metadata->>'espn_status' IS DISTINCT FROM '{fu.DROPPED_FROM_CARD}' ORDER BY m.match_date, m.id"
+        )
+
     def test_the_statements_every_sport_shares_do_not_know_the_fix(self):
         shared = (
             fu.ESPN_CANCELLED_SQL,
