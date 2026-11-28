@@ -359,6 +359,10 @@ def _names_match(row: dict, home: str, away: str) -> bool:
 
 
 def _espn_ids_of(row: dict) -> set[str]:
+    # Not read: metadata.reopened_redrawn_espn_id (fetch_upcoming.REOPENED_KEY), the id a re-drawn MMA slot was
+    # released from before ESPN listed the pairing again and the row was re-opened. That key dates from
+    # 2026-11-28; this tool's one reviewed run was 2026-11-02 (ALREADY DONE). An entry that names that old id for
+    # a re-opened row is refused (it fails safe): a new list must name the id the row carries now.
     meta, ext = row.get("metadata") or {}, row.get("external_ids") or {}
     return {str(v) for v in (ext.get("espn"), meta.get("cancelled_espn_id"), meta.get("redrawn_espn_id")) if v}
 
