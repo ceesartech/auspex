@@ -30,27 +30,41 @@ RETIRE  a duplicate of a finished bout that a settled rec still pins through
         duplicate no rec pins is NOT labelled; the operator merge tool owns it.
 
 Everything else is HELD and reported on every run:
-KEEP    expected for ever (INFO): a row a rec is filed on (rec_home), a
-        duplicate this tool retired (retired_duplicate), a row on the ack list.
+KEEP    expected for ever (INFO): a bout a rec is filed on that would
+        otherwise be DELETEd (rec_home: the same never-fought proof and the
+        same checks; the rec's foreign key is why the row stays), a duplicate
+        this tool retired (retired_duplicate), a row on the ack list.
 WAIT    a write that waits one more night (INFO): the row changed after the
         backup this run accepted was taken (backup_soak).
-ANOMALY a row a person must look at (ERROR, with a fixed remedy sentence:
-        REMEDIES). Any anomaly makes the run exit 3 AFTER the safe writes
-        commit, every day until it is resolved or acknowledged.
+ANOMALY a row a person must look at (ERROR, with a remedy sentence: REMEDIES,
+        filled in from the row by remedy()). Any anomaly makes the run exit 3
+        AFTER the safe writes commit, every day until it is resolved or
+        acknowledged.
+A rec on a cancelled row is NOT a reason to keep it quietly: the grader voids
+every open rec on a cancelled bout 72 h after kickoff, fought or not. A
+cancelled row without the never-fought proof (a re-drawn slot no finished card
+has spoken for, ESPN's own cancel, an operator's) is an ANOMALY with or without
+a rec, so a fought bout whose result missed its row is reported until the
+result lands or a person acknowledges it.
 
 THE ACK LIST (--ack-list, default scripts/data/mma_stale_bout_acks.csv)
 ----------------------------------------------------------------------
-Columns match_id, reason, evidence; '#' lines are comments; every field filled.
-An ANOMALY whose reason equals the listed reason becomes KEEP acked. A row that
-classifies otherwise is never acked (a stale ack is logged at WARNING), and
-open_rec can never be listed. A missing or malformed list is exit 1.
+Columns match_id, reason, evidence; '#' lines are comments; every field filled;
+UTF-8. An ANOMALY whose reason equals the listed reason becomes KEEP acked. So
+does a planned WRITE listed under its own reason (dropped_from_card for a
+DELETE, pinned_duplicate for a RETIRE): that is how a person holds a row this
+tool would write, e.g. one whose delete or label was reversed by hand. A row
+that classifies otherwise is never acked (a stale ack is logged at WARNING),
+and open_rec can never be listed. A missing or malformed list is exit 1.
 
 PRECONDITIONS AND SHAPE OF --apply
 ----------------------------------
-1. Plan in a READ ONLY transaction: facts -> classify (pure) -> ack list. The
-   plan is logged (ROW lines, the PLAN line) and the caps are evaluated in both
-   modes: deletes per card, deletes in total, retires. Over any cap is exit 2
-   with nothing of either kind written.
+1. Plan in a READ ONLY transaction (the same lock_timeout and
+   statement_timeout as the write: a table lock held by a migration is exit 1,
+   never an unbounded wait): facts -> classify (pure) -> ack list. The plan is
+   logged (ROW lines, the PLAN line) and the caps are evaluated in both modes:
+   deletes per card, deletes in total, retires. Over any cap is exit 2 with
+   nothing of either kind written.
 2. Backup: the newest dump of this database in --backup-dir that B2 holds with
    the same byte size (BACKUP_S3_BUCKET set; a dump B2 does not hold yet is
    skipped, an unverifiable one refuses) — or, without a bucket, the newest
@@ -101,10 +115,20 @@ KNOWN LIMITS (loud, not silent)
 * A retired duplicate keeps its odds and snapshots (a WARNING names the two
   whose twins hold none); a reviewed operator move is a recorded follow-up.
 * Bout-less fighter (teams) rows are never touched.
+* A matches row with no league (league_id NULL) has no sport and is never
+  read; a row with no status is read and reported (stale_unknown_status), one
+  with no updated_at is never written (no_updated_at). No code path writes any
+  of the three.
+* repair_fixture_orphans.py --sport mma reads no metadata and plans the rows
+  this tool holds for a person as deletes; it refuses an MMA --apply that is
+  not pinned row by row (--expect-rows).
 
-REVERSAL: re-insert the archived rows in the archive's order (matches first,
+REVERSAL: pause the DAG first (an unchanged row is planned again the next
+morning); re-insert the archived rows in the archive's order (matches first,
 then the tables below it); a RETIRE is reversed by removing the two metadata
-keys and restoring the archived status. OPERATIONS.md, "MMA stale bouts".
+keys and restoring the archived status; then list the row in the ack list
+under dropped_from_card / pinned_duplicate to keep it. OPERATIONS.md, "MMA
+stale bouts".
 
 Usage (inside the api container; a dry run is the default):
     python /app/scripts/mma_stale_bout_cleanup.py
@@ -191,26 +215,41 @@ REASON_REC_HOME = "rec_home"
 REASON_ACKED = "acked"
 REASON_SOAK = "backup_soak"
 OPEN_REC = "open_rec"
+UNPINNED_DUPLICATE = "unpinned_duplicate"
+NO_UPDATED_AT = "no_updated_at"
+
+# The writes a person can hold through the ack list, under the reason the ROW line prints -> the action it stops.
+HOLDABLE_WRITES = {REASON_DROPPED: DELETE, REASON_PINNED_DUPLICATE: RETIRE}
 
 PLAN_KEYS = ("delete", "retire", "keep", "acked", "wait", "anomaly")
 
 _ACK = "review, then add it to the ack list"
-# Every reason classify() can return with ANOMALY -> the one fixed sentence that says what to do. Each ends in a
-# tool that changes the facts or in the ack list (tests pin both, and that the keys are exactly classify's reasons).
+# <dates> and <twin> are filled in per row by remedy(): the ESPN scoreboard days the bout's card can be filed
+# under (card_days: the kickoff's UTC date is NOT always the card's day) and the finished twin's id.
+_BACKFILL = "backfill that card: backfill_results.py --sport mma --dates <dates> (dry run, then --apply --expect-plan)"
+_BACKFILL_NOTES = (
+    "a plan with results=0 read no card (the wrong days) and says nothing about the row; after an apply run "
+    "compute_features_mma.py --all-finished --force"
+)
+_BACKFILL_OR_ACK = f"{_BACKFILL}; {_BACKFILL_NOTES}; if the card was read and the row does not change, {_ACK}"
+# Every reason classify() can return with ANOMALY -> the sentence that says what to do. Each ends in a tool that
+# changes the facts or in the ack list (tests pin both, and that the keys are exactly classify's reasons). Where
+# the tool that helps depends on the row itself (an open rec, a duplicate of a bout with no winner) this holds the
+# sentence for the common case and the constants below it the others: remedy() picks.
 REMEDIES: dict[str, str] = {
     OPEN_REC: (
-        "an open rec sits on a stale bout: settle or void it with repair_stranded_recs.py --sport mma (dry run "
-        "first); never acked"
+        "an open rec sits on a stale duplicate of a finished bout: settle it from the twin <twin> with "
+        "repair_stranded_recs.py --sport mma (dry run, then --apply); never acked"
     ),
     "orphan_label_inconsistent": f"the row carries orphan_of but is not a retired duplicate of a finished bout: {_ACK}",
     "stale_live": f"a bout left 'live' for days: {_ACK}",
     "stale_postponed": f"a bout left 'postponed' for days: {_ACK}",
-    "stale_unknown_status": f"a status this tool does not know: {_ACK}",
+    "stale_unknown_status": f"a status this tool does not know, or none at all: {_ACK}",
     "missing_fighter": f"the row has no home or away fighter: {_ACK}",
     "rec_filed_on_duplicate": f"a rec or betting_history row is filed on a duplicate of a finished bout: {_ACK}",
     "rec_filed_elsewhere": f"a rec's prediction sits on this row but the rec is filed on another row: {_ACK}",
     "duplicate_with_espn_id": f"a duplicate of a finished bout still holds an ESPN competition id: {_ACK}",
-    "unpinned_duplicate": (
+    UNPINNED_DUPLICATE: (
         "repair_fixture_orphans.py --sport mma dry run, then apply ONLY with --expect-rows listing exactly this row "
         "as merge_delete and --hold-list for every other planned row; then recompute features for the twin and "
         "grade_completed_matches.py --match-id <twin>; a new fork means an ingestion fault: check that card's "
@@ -218,20 +257,38 @@ REMEDIES: dict[str, str] = {
     ),
     "ambiguous_twin": f"several finished rows for this pairing disagree or tie: {_ACK}",
     "pair_row_nearby": f"one bout on two rows: merge_mma_fighters.py with a reviewed fold, or {_ACK}",
-    "scheduled_no_result": (
-        "backfill that card: backfill_results.py --sport mma --dates <date> (dry run, then --apply --expect-plan); "
-        f"if the row does not change, {_ACK}"
-    ),
-    "redrawn_unproven": (
-        "backfill that card: backfill_results.py --sport mma --dates <date> (dry run, then --apply --expect-plan); "
-        f"if the row does not change, {_ACK}"
-    ),
+    "scheduled_no_result": _BACKFILL_OR_ACK,
+    "redrawn_unproven": _BACKFILL_OR_ACK,
     "cancel_unproven": f"cancelled without ESPN's dropped-from-card proof: {_ACK}",
     "dropped_with_espn_id": f"a dropped bout still holds an ESPN competition id: {_ACK}",
     "possible_second_spelling": (
         f"one fighter under two rows? merge_mma_fighters.py; a real replacement opponent: {_ACK}"
     ),
+    NO_UPDATED_AT: (
+        "the row has no updated_at, so no backup can be shown to hold it and no write can be pinned to it; it is "
+        f"never written: {_ACK}"
+    ),
 }
+# An open rec that repair_stranded_recs.py does not plan (it reads 'pending' recs filed on a 'scheduled' row, or
+# on a retired duplicate, whose finished twin has both scores; --void-no-twin is refused for MMA in code).
+OPEN_REC_BACKFILL = (
+    f"an open rec sits on a stale bout with no result on any row: {_BACKFILL}: a result settles the rec, and a "
+    f"bout the finished card drops is cancelled and its rec voided by the grader; {_BACKFILL_NOTES}; if the card "
+    "was read and the row does not change, the rec needs a reviewed manual void; never acked"
+)
+OPEN_REC_MANUAL = (
+    "an open rec sits on a stale bout and no tool settles it as it stands: repair_stranded_recs.py --sport mma "
+    "reads only 'pending' recs filed on a 'scheduled' row (or a retired duplicate) whose finished twin has both "
+    "scores, so set a 'placed' rec back to 'pending' first; a twin with no winner, a rec filed on another row, or "
+    "a cancelled row whose rec the grader did not void needs a reviewed manual settle or void; never acked"
+)
+# A duplicate of a bout with no winner: repair_fixture_orphans.py wants both scores of a twin, so it sees none.
+UNPINNED_NO_WINNER = (
+    "the finished twin <twin> is a bout with no winner, which repair_fixture_orphans.py does not take for a twin: "
+    "its --sport mma dry run plans this row as delete_no_twin and moves nothing onto the twin; apply ONLY with "
+    "--expect-rows listing exactly this row as delete_no_twin and --hold-list for every other planned row, or "
+    f"{_ACK}"
+)
 
 
 class UnusableRequest(ValueError):
@@ -309,7 +366,7 @@ class OrphanTarget:
 @dataclass(frozen=True)
 class Facts:
     id: str
-    status: str
+    status: Optional[str]  # NULL passes the column's CHECK: such a row is read and reported, never skipped
     match_date: datetime
     updated_at: Optional[datetime]
     home_team_id: Optional[str]
@@ -436,7 +493,9 @@ def classify(f: Facts) -> Decision:
         if f.espn_id:
             return _anomaly("duplicate_with_espn_id", twin.id)
         if not f.recs_via_prediction:
-            return _anomaly("unpinned_duplicate", twin.id)
+            return _anomaly(UNPINNED_DUPLICATE, twin.id)
+        if f.updated_at is None:  # the write is guarded on updated_at and soaked against it: NULL passes neither
+            return _anomaly(NO_UPDATED_AT, twin.id)
         return Decision(RETIRE, REASON_PINNED_DUPLICATE, twin.id)
     # 5.
     if state == TWIN_AMBIGUOUS:
@@ -447,10 +506,12 @@ def classify(f: Facts) -> Decision:
     # 7. a stale 'scheduled' row with no result anywhere is never junk by itself
     if f.status == "scheduled":
         return _anomaly("scheduled_no_result")
-    # 8. cancelled, no twin
-    if filed_here:
-        return Decision(KEEP, REASON_REC_HOME)
-    if f.recs_via_prediction:
+    # 8. cancelled, no twin. The row is DELETEd, or KEPT as a rec's home, only once every check below has passed:
+    #    a rec filed on the row says nothing about whether the bout was fought (the grader voids every open rec on
+    #    a cancelled row 72 h after kickoff, with no proof asked), so it must never turn an unproven cancel, a row
+    #    that still holds an ESPN id or a possible second spelling into a quiet keeper. Those are the rows a missed
+    #    result leaves behind, and the ones with a rec are the ones that carried money.
+    if f.recs_via_prediction and not filed_here:
         return _anomaly("rec_filed_elsewhere")
     if not drop_proof(md):
         return _anomaly("redrawn_unproven" if REDRAWN_KEY in md else "cancel_unproven")
@@ -458,7 +519,68 @@ def classify(f: Facts) -> Decision:
         return _anomaly("dropped_with_espn_id")
     if second_spelling_possible(f):
         return _anomaly("possible_second_spelling")
+    if filed_here:  # proven never fought, and a rec or history row is filed on it: its home, kept for ever
+        return Decision(KEEP, REASON_REC_HOME)
+    if f.updated_at is None:
+        return _anomaly(NO_UPDATED_AT)
     return Decision(DELETE, REASON_DROPPED)
+
+
+# ---------------------------------------------------------------------------
+# The remedy for an anomaly, filled in from the row (pure)
+# ---------------------------------------------------------------------------
+
+
+def card_days(match_date: datetime) -> str:
+    """The value for backfill_results.py --dates: the ESPN scoreboard days this bout's card can be filed under.
+    ESPN files a card under its US date, and a kickoff stored in UTC is on that date or on the next one (the
+    2026-11-08T01:00Z main-card bouts are on the 2026-11-07 card). So both days are named: the day before the
+    kickoff's UTC date, and that date. A day ESPN lists no card for adds nothing to the backfill's plan."""
+    day = match_date.astimezone(timezone.utc).date()
+    return f"{(day - timedelta(days=1)).isoformat()},{day.isoformat()}"
+
+
+def _scored(twin: Optional[Twin]) -> bool:
+    return twin is not None and twin.home_score is not None and twin.away_score is not None
+
+
+def open_rec_remedy(f: Facts) -> str:
+    """Which sentence helps with an open rec on this row. repair_stranded_recs.py settles a 'pending' rec filed
+    on a 'scheduled' row (or on a retired duplicate) from a finished twin with both scores, and nothing else: it
+    plans nothing without such a twin, refuses --void-no-twin for MMA and never reads 'placed'. A 'scheduled' row
+    with no result anywhere is the results backfill's (it settles 'pending' and 'placed' alike). Everything else
+    has no tool."""
+    twin, state = select_twin(f.twins, f.match_date)
+    open_here = [s for s in f.recs_by_match if s in OPEN_REC_STATUSES]
+    filed_elsewhere = any(r.status in OPEN_REC_STATUSES and r.match_id != f.id for r in f.recs_via_prediction)
+    repairable_row = f.status == "scheduled" or (f.status == "cancelled" and gc.ORPHAN_OF_KEY in f.metadata)
+    if (
+        repairable_row
+        and state == TWIN_OK
+        and _scored(twin)
+        and open_here
+        and all(s == "pending" for s in open_here)
+        and not filed_elsewhere
+    ):
+        return REMEDIES[OPEN_REC]
+    if f.status == "scheduled" and state == TWIN_NONE and not f.pair_rows and open_here and not filed_elsewhere:
+        return OPEN_REC_BACKFILL
+    return OPEN_REC_MANUAL
+
+
+def remedy(p: Planned) -> str:
+    """What to do about an ANOMALY row: the sentence for its reason (REMEDIES, or the variant these facts call
+    for) with the row's own values in place of <dates> (card_days) and <twin> (the finished twin's id)."""
+    f, d = p.facts, p.decision
+    twin, state = select_twin(f.twins, f.match_date)
+    if d.reason == OPEN_REC:
+        text = open_rec_remedy(f)
+    elif d.reason == UNPINNED_DUPLICATE and state == TWIN_OK and not _scored(twin):
+        text = UNPINNED_NO_WINNER
+    else:
+        text = REMEDIES[d.reason]
+    twin_id = d.twin_id or (twin.id if state == TWIN_OK and twin is not None else None)
+    return text.replace("<dates>", card_days(f.match_date)).replace("<twin>", twin_id or "<twin>")
 
 
 # ---------------------------------------------------------------------------
@@ -475,14 +597,21 @@ class Ack:
 
 def load_acks(path: Path) -> dict[str, Ack]:
     """The reviewed ack list: match_id -> Ack. '#' lines are comments; every column present, every field filled,
-    match_id a UUID listed once, reason an anomaly reason other than open_rec. Anything else raises AckListError
-    (a missing file raises OSError): the run then exits 1 before it reads the database."""
-    with path.open(newline="", encoding="utf-8") as fh:
-        reader = csv.DictReader(line for line in fh if not line.startswith("#"))
-        missing = [f for f in ACK_FIELDS if f not in (reader.fieldnames or [])]
-        if missing:
-            raise AckListError(f"{path}: missing column(s) {', '.join(missing)}")
-        rows = [{k: (v or "").strip() for k, v in r.items() if k is not None} for r in reader]
+    match_id a UUID listed once, reason an anomaly reason other than open_rec or a write to hold (HOLDABLE_WRITES).
+    UTF-8, with or without a byte-order mark (a spreadsheet's "CSV UTF-8" writes one). Anything else raises
+    AckListError, a file in another encoding or one the csv module cannot parse included (a missing file raises
+    OSError): the run then exits 1 before it reads the database."""
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as fh:
+            reader = csv.DictReader(line for line in fh if not line.startswith("#"))
+            missing = [f for f in ACK_FIELDS if f not in (reader.fieldnames or [])]
+            if missing:
+                raise AckListError(f"{path}: missing column(s) {', '.join(missing)}")
+            rows = [{k: (v or "").strip() for k, v in r.items() if k is not None} for r in reader]
+    except (UnicodeError, csv.Error) as e:
+        raise AckListError(
+            f"{path}: not a UTF-8 CSV file ({type(e).__name__}: {e}) — save it as UTF-8, one row per line"
+        ) from e
     out: dict[str, Ack] = {}
     for n, r in enumerate(rows, start=1):
         empty = [f for f in ACK_FIELDS if not r.get(f)]
@@ -494,22 +623,25 @@ def load_acks(path: Path) -> dict[str, Ack]:
             raise AckListError(f"{path}: data row {n}: {r['match_id']} is listed twice")
         if r["reason"] == OPEN_REC:
             raise AckListError(f"{path}: data row {n}: {OPEN_REC} is never acked — settle or void the rec")
-        if r["reason"] not in REMEDIES:
+        if r["reason"] not in REMEDIES and r["reason"] not in HOLDABLE_WRITES:
             raise AckListError(
-                f"{path}: data row {n}: {r['reason']!r} is not an anomaly reason ({', '.join(sorted(REMEDIES))})"
+                f"{path}: data row {n}: {r['reason']!r} is not an anomaly reason ({', '.join(sorted(REMEDIES))}) "
+                f"or a write to hold ({', '.join(sorted(HOLDABLE_WRITES))})"
             )
         out[r["match_id"]] = Ack(r["match_id"], r["reason"], r["evidence"])
     return out
 
 
 def plan_rows(facts: Iterable[Facts], acks: dict[str, Ack]) -> list[Planned]:
-    """classify() every row, then the ack list: an ANOMALY whose reason is the listed one becomes KEEP acked.
-    open_rec is never acked, whatever the list says."""
+    """classify() every row, then the ack list: an ANOMALY whose reason is the listed one becomes KEEP acked, and
+    so does a DELETE or RETIRE listed under its own reason (a person holds the write: HOLDABLE_WRITES). The list
+    can only ever stop a write or a page, never cause a write. open_rec is never acked, whatever the list says."""
     out: list[Planned] = []
     for f in facts:
         d = classify(f)
         ack = acks.get(f.id)
-        acked = d.action == ANOMALY and d.reason != OPEN_REC and ack is not None and ack.reason == d.reason
+        ackable = (d.action == ANOMALY and d.reason != OPEN_REC) or HOLDABLE_WRITES.get(d.reason) == d.action
+        acked = ackable and ack is not None and ack.reason == d.reason
         out.append(Planned(f, d, Decision(KEEP, REASON_ACKED, d.twin_id) if acked else d))
     return out
 
@@ -631,10 +763,12 @@ CANDIDATES_SQL = f"""
       LEFT JOIN teams ht ON ht.id = m.home_team_id
       LEFT JOIN teams at ON at.id = m.away_team_id
      WHERE l.sport = '{SPORT}'
-       AND m.status <> 'finished'
+       AND m.status IS DISTINCT FROM 'finished'
        AND {_FLOOR}
      ORDER BY m.match_date, m.id
 """
+# IS DISTINCT FROM, here and in the two "any status but cancelled" facts below: status is nullable (NULL passes the
+# column's CHECK), and `<>` would silently drop such a row from the candidates, or from the rows that hold one.
 
 RECS_BY_MATCH_SQL = """
     SELECT r.match_id::text AS row_id, r.status
@@ -678,7 +812,7 @@ PAIR_ROWS_SQL = f"""
        AND ((o.home_team_id = c.home_team_id AND o.away_team_id = c.away_team_id)
          OR (o.home_team_id = c.away_team_id AND o.away_team_id = c.home_team_id))
      WHERE c.id = ANY(%(ids)s::uuid[])
-       AND o.status <> 'cancelled'
+       AND o.status IS DISTINCT FROM 'cancelled'
        AND o.match_date >= c.match_date - {_WINDOW}
        AND o.match_date <= c.match_date + {_WINDOW}
      ORDER BY o.match_date, o.id
@@ -686,6 +820,10 @@ PAIR_ROWS_SQL = f"""
 
 # Rows in which exactly ONE of the candidate's fighters meets someone else, around its kickoff. (A fighter row
 # only ever appears in MMA bouts, so no sport filter: leaving one out can only hold a row back, never free it.)
+# "Exactly one" is NULL-safe (COALESCE): a row whose other side has no fighter row at all (matches.home_team_id /
+# away_team_id are nullable) is an other bout against an unknown opponent, and comes back with a NULL opponent,
+# which second_spelling_possible() holds the candidate for. Without the COALESCE the `NOT (… AND …)` is NULL for
+# such a row and the bout is silently dropped.
 OTHER_BOUTS_SQL = f"""
     SELECT c.id::text AS row_id, o.id::text AS id,
            CASE WHEN c.home_team_id IN (o.home_team_id, o.away_team_id) THEN 'home' ELSE 'away' END AS shared,
@@ -693,12 +831,12 @@ OTHER_BOUTS_SQL = f"""
       FROM matches c
       JOIN matches o ON o.id <> c.id
        AND (o.home_team_id IN (c.home_team_id, c.away_team_id) OR o.away_team_id IN (c.home_team_id, c.away_team_id))
-       AND NOT (o.home_team_id IN (c.home_team_id, c.away_team_id)
-                AND o.away_team_id IN (c.home_team_id, c.away_team_id))
+       AND NOT COALESCE(o.home_team_id IN (c.home_team_id, c.away_team_id)
+                        AND o.away_team_id IN (c.home_team_id, c.away_team_id), false)
       LEFT JOIN teams opp ON opp.id = CASE WHEN o.home_team_id IN (c.home_team_id, c.away_team_id)
                                            THEN o.away_team_id ELSE o.home_team_id END
      WHERE c.id = ANY(%(ids)s::uuid[])
-       AND o.status <> 'cancelled'
+       AND o.status IS DISTINCT FROM 'cancelled'
        AND o.match_date >= c.match_date - {_WINDOW}
        AND o.match_date <= c.match_date + {_WINDOW}
      ORDER BY o.match_date, o.id
@@ -839,6 +977,11 @@ RETIRE_GUARDS: tuple[tuple[str, str], ...] = (
     ("twin_finished", f"EXISTS ({_TWIN} AND t.status = 'finished')"),
     ("twin_kickoff", f"EXISTS ({_TWIN} AND t.match_date = %(twin_match_date)s)"),
     ("twin_pair", f"EXISTS ({_TWIN} AND t.home_team_id = m.home_team_id AND t.away_team_id = m.away_team_id)"),
+    # the twin window, as TWINS_SQL reads it: a finished row further off is another fight of the two, not this one
+    (
+        "twin_window",
+        f"EXISTS ({_TWIN} AND t.match_date >= m.match_date - {_WINDOW} AND t.match_date <= m.match_date + {_WINDOW})",
+    ),
 )
 
 
@@ -898,7 +1041,9 @@ def orphan_note(as_of: datetime) -> str:
     return f"{TOOL} {as_of.astimezone(timezone.utc).date().isoformat()}: duplicate of the finished bout"
 
 
-def retire_params(p: Planned, as_of: datetime, stale_after_hours: int) -> dict:
+def retire_params(
+    p: Planned, as_of: datetime, stale_after_hours: int, twin_window_hours: int = DEFAULT_TWIN_WINDOW_HOURS
+) -> dict:
     f = p.facts
     twin = next((t for t in f.twins if t.id == p.decision.twin_id), None)
     if twin is None:
@@ -912,6 +1057,7 @@ def retire_params(p: Planned, as_of: datetime, stale_after_hours: int) -> dict:
         "updated_at": f.updated_at,
         "twin": twin.id,
         "twin_match_date": twin.match_date,
+        "window": str(twin_window_hours),
         "note": orphan_note(as_of),
         "as_of": as_of,
         "stale": str(stale_after_hours),
@@ -926,9 +1072,11 @@ def run_delete(cur, rows: list[Planned], as_of: datetime, stale_after_hours: int
     return sorted(r["id"] for r in cur.fetchall())
 
 
-def run_retire(cur, p: Planned, as_of: datetime, stale_after_hours: int) -> list[str]:
+def run_retire(
+    cur, p: Planned, as_of: datetime, stale_after_hours: int, twin_window_hours: int = DEFAULT_TWIN_WINDOW_HOURS
+) -> list[str]:
     """The ids (one, or none when a guard refused) the guarded UPDATE labelled."""
-    cur.execute(RETIRE_SQL, retire_params(p, as_of, stale_after_hours))
+    cur.execute(RETIRE_SQL, retire_params(p, as_of, stale_after_hours, twin_window_hours))
     return sorted(r["id"] for r in cur.fetchall())
 
 
@@ -1336,7 +1484,8 @@ def _kickoff(ts: datetime) -> str:
 
 def row_line(p: Planned) -> str:
     f, d = p.facts, p.decision
-    line = f"ROW {f.id} {f.home} v {f.away} {_kickoff(f.match_date)} {f.status} -> {d.action} {d.reason}"
+    status = f.status if f.status is not None else "no-status"
+    line = f"ROW {f.id} {f.home} v {f.away} {_kickoff(f.match_date)} {status} -> {d.action} {d.reason}"
     if d.reason == REASON_ACKED:
         line += f" ({p.classified.reason})"
     if d.twin_id:
@@ -1347,7 +1496,7 @@ def row_line(p: Planned) -> str:
 def log_plan(plan: list[Planned]) -> None:
     for p in plan:
         if p.decision.action == ANOMALY:
-            logger.error("%s — %s", row_line(p), REMEDIES[p.decision.reason])
+            logger.error("%s — %s", row_line(p), remedy(p))
         else:
             logger.info("%s", row_line(p))
         if p.decision.action == RETIRE:
@@ -1374,7 +1523,8 @@ def page_text(
     code: int, apply: bool, cause: str, plan: list[Planned], as_of: Optional[datetime], stale_after_hours: int
 ) -> str:
     """The Telegram text for a non-zero exit. Exit 3: the PLAN line and every anomaly, newest kickoff first (a new
-    one is then never cut off by the length limit); any other code: one sentence naming the cause."""
+    one is then never cut off by the length limit); any other code: one sentence naming the cause. The id is the
+    short one: the full id an ack needs is on the row's ROW line in the task log (or a dry run)."""
     head = f"{TOOL} exit {code} ({'apply' if apply else 'dry run'})"
     if code != EXIT_ANOMALY or as_of is None:
         return f"{head}: {cause}"
@@ -1383,7 +1533,7 @@ def page_text(
         f = p.facts
         lines.append(
             f"- {f.id[:8]} {f.home} v {f.away} {_kickoff(f.match_date)} {p.decision.reason}, held "
-            f"{held_days(p, as_of, stale_after_hours)} days: {REMEDIES[p.decision.reason]}"
+            f"{held_days(p, as_of, stale_after_hours)} days: {remedy(p)}"
         )
     return "\n".join(lines)
 
@@ -1419,10 +1569,35 @@ class Outcome:
 
 BUSY_PGCODES = frozenset({"40001", "40P01", "55P03"})  # serialization failure, deadlock, lock timeout
 BUSY = "busy / changed since plan; nothing written; the next run retries"
+PLAN_BUSY_PGCODES = frozenset({"55P03", "57014"})  # lock timeout, statement timeout (query_canceled)
 
 
 def _first_line(e: BaseException) -> str:
     return (str(e).strip().splitlines() or [type(e).__name__])[0]
+
+
+def _set_timeouts(cur) -> None:
+    """Bound every lock wait and every statement of the current transaction, the plan's read as much as the
+    write: a migration or a VACUUM FULL holding matches must end the run as exit 1 with its line and its page,
+    not leave it waiting until the DAG's `timeout 300` kills it without a word (or, run by hand, for ever)."""
+    cur.execute("SET LOCAL lock_timeout = %s", (LOCK_TIMEOUT,))
+    cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT,))
+
+
+def _rollback(conn) -> None:
+    """ROLLBACK on the way to reporting a failure. A connection that is already gone (the server restarted, the
+    backend was killed) makes rollback() itself raise; that must not replace the failure being reported or skip
+    what follows it (the cause line, the archive's rename). Nothing is lost by going on: a transaction whose
+    connection is gone before COMMIT was sent is rolled back by the server."""
+    try:
+        conn.rollback()
+    except psycopg2.Error as e:
+        logger.error(
+            "ROLLBACK itself failed (%s: %s): the connection is gone, and the server rolls back a transaction "
+            "whose connection is lost",
+            type(e).__name__,
+            _first_line(e),
+        )
 
 
 def _write_transaction(
@@ -1439,8 +1614,7 @@ def _write_transaction(
     writes = writes_of(plan)
     ids = sorted(p.facts.id for p in writes)
     cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-    cur.execute("SET LOCAL lock_timeout = %s", (LOCK_TIMEOUT,))
-    cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT,))
+    _set_timeouts(cur)
     # The first query, so the snapshot is taken with the rows already ours. By id, no join: a join would lock the
     # league row too and stall every MMA insert behind this transaction.
     cur.execute(LOCK_ROWS_SQL, (ids,))
@@ -1475,7 +1649,7 @@ def _write_transaction(
             f"{sorted(set(delete_ids) ^ set(deleted))} — a guard refused"
         )
     for p in sorted(retires, key=lambda p: p.facts.id):
-        labelled = run_retire(cur, p, as_of, opts.stale_after_hours)
+        labelled = run_retire(cur, p, as_of, opts.stale_after_hours, opts.twin_window_hours)
         if labelled != [p.facts.id]:
             raise GuardError(f"the RETIRE of {p.facts.id} touched {len(labelled)} row(s), expected 1 — a guard refused")
     check_gates(before, read_counts(cur), len(delete_ids))
@@ -1501,15 +1675,19 @@ def run(
         # 1. the plan, in a READ ONLY snapshot
         try:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            _set_timeouts(cur)
             cur.execute("SELECT now() AS now, current_database() AS db")
             head = cur.fetchone()
             as_of = opts.as_of or head["now"]
             db_name = head["db"]
             facts = load_facts(cur, as_of, opts.stale_after_hours, opts.twin_window_hours)
         except psycopg2.Error as e:
-            conn.rollback()
-            logger.error("ERROR: reading the plan failed (%s) — nothing written", _first_line(e))
-            return Outcome(exit_code(error=True), f"reading the plan failed: {_first_line(e)}")
+            _rollback(conn)
+            why = _first_line(e)
+            if e.pgcode in PLAN_BUSY_PGCODES:
+                why += " (the database is busy: a table lock or a slow statement; the next run retries)"
+            logger.error("ERROR: reading the plan failed (%s) — nothing written", why)
+            return Outcome(exit_code(error=True), f"reading the plan failed: {why}")
         conn.rollback()  # the plan transaction ends here, before any network I/O
         plan = plan_rows(facts, acks)
         logger.info(
@@ -1577,7 +1755,7 @@ def run(
         try:
             deleted, retired = _write_transaction(conn, cur, opts, plan, as_of, acks, backup.stamp, archive)
         except Exception as e:  # noqa: BLE001 - every failure here means: roll back, say why, exit 1
-            conn.rollback()
+            _rollback(conn)  # COMMIT was never sent on this path: whatever happened, nothing is committed
             if isinstance(e, psycopg2.Error) and e.pgcode in BUSY_PGCODES:
                 cause = f"{BUSY} ({_first_line(e)})"
             elif isinstance(e, DriftError):

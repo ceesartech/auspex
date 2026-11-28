@@ -68,7 +68,9 @@ msc = importlib.util.module_from_spec(_spec)
 sys.modules["mma_stale_bout_cleanup_pg"] = msc
 _spec.loader.exec_module(msc)
 
-fu, gcm, bp = msc.fu, msc.gc, msc.bp  # the modules the tool itself reads
+fu, gcm, bp, rsr = msc.fu, msc.gc, msc.bp, msc.rsr  # the modules the tool itself reads
+import repair_fixture_orphans as rfo  # noqa: E402 - the operator tool two remedies name: what does IT plan?
+
 MMA = fu.SPORT_CONFIGS["mma"]
 NOW = datetime.now(timezone.utc).replace(second=0, microsecond=0)  # ESPN's dates carry minutes, not seconds
 CARD = NOW - timedelta(days=10)
@@ -578,6 +580,65 @@ def test_a_dropped_bout_a_rec_is_filed_on_is_kept_for_ever(w, caplog):
     assert not tool_log(caplog)  # expected for ever: INFO only
 
 
+def _release(w, row, espn_id):
+    """ESPN re-fills the row's competition id with two other fighters: the real release, as the sweep runs it."""
+    with w.cur() as cur:
+        cur.execute("SELECT id, status, metadata FROM matches WHERE id = %s", (row,))
+        assert fu._release_redrawn_slot(cur, MMA, espn_id, dict(cur.fetchone())) is True
+    w.conn.commit()
+
+
+def test_a_redrawn_release_is_reported_until_a_card_proves_it_whether_or_not_a_rec_is_filed_on_it(w, caplog):
+    """The loud path for a result that missed its row. A release with a rec used to be KEEP rec_home at once
+    (INFO, exit 0, for ever): the grader voids the rec 72 h after kickoff, before this tool's 96 h floor, and a
+    rec on the row was read before the proof was asked for. The rows that carried money were the quiet ones."""
+    bare = w.row("Br", "Bo", CARD, espn="401928114")
+    held = w.row("Ba", "Ca", CARD, espn="401928115")
+    rec = w.rec(w.prediction(held), held, "pending")
+    _release(w, bare, "401928114")
+    _release(w, held, "401928115")
+    with w.cur() as cur:  # the grader, 72 h after kickoff: every open rec on a cancelled match is voided
+        assert gcm.void_recs_on_cancelled_matches(cur) == (1, 0)
+    w.conn.commit()
+    w.age(bare, held)
+    for row in (bare, held):
+        m = w.match(row)
+        assert m["status"] == "cancelled" and set(m["metadata"]) == {"redrawn_espn_id"}
+        assert fu.redraw_release(m["status"], m["metadata"]) and not msc.drop_proof(m["metadata"])
+    assert w.one("SELECT status, match_id::text AS m FROM betting_recommendations WHERE id = %s", rec) == {
+        "status": "void",
+        "m": held,
+    }
+
+    before = w.fingerprint()
+    with caplog.at_level(logging.INFO, logger=LOG):
+        out = w.run(apply=True)
+    assert out.code == 3 and out.cause == "2 anomalies held" and w.fingerprint() == before
+    assert decision(out, bare) == ("ANOMALY", "redrawn_unproven")
+    assert decision(out, held) == ("ANOMALY", "redrawn_unproven")  # the same row with a rec: just as loud
+    assert len(tool_log(caplog, logging.ERROR)) == 2
+
+    # a person reviews the one with the rec and acknowledges it: that, not the rec, is what quiets it
+    acks = {held: msc.Ack(held, "redrawn_unproven", "ESPN's card never listed the pairing again; reviewed")}
+    out = w.run(apply=True, acks=acks)
+    assert out.code == 3 and decision(out, held) == ("KEEP", "acked") and counts(out) == plan(acked=1, anomaly=1)
+
+    # or the card finishes without either pairing: fetch_upcoming stamps both releases with ESPN's proof
+    with w.cur() as cur:
+        fu.cancel_dropped_bouts(cur, MMA, w.league, [_card("600", _comp("7000", CARD, *w_card(w)))])
+    w.conn.commit()
+    w.age(bare, held)
+    for row in (bare, held):
+        assert msc.drop_proof(w.match(row)["metadata"]) and "redrawn_espn_id" in w.match(row)["metadata"]
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=LOG):
+        out = w.run(apply=True)
+    assert out.code == 0 and out.deleted == 1 and w.match(bare) is None
+    assert decision(out, held) == ("KEEP", "rec_home") and w.match(held)["status"] == "cancelled"
+    assert not tool_log(caplog)  # proven never fought: now it is the rec's home, at INFO, for ever
+    assert w.one("SELECT status FROM betting_recommendations WHERE id = %s", rec)["status"] == "void"
+
+
 def test_an_acked_anomaly_is_kept_and_a_stale_ack_is_only_a_warning(w, caplog):
     redrawn = w.row("Br", "Bo", CARD, status="cancelled", metadata={"redrawn_espn_id": "401928114"})
     gone = "00000000-0000-4000-8000-000000000001"
@@ -645,6 +706,18 @@ def _postponed(w):
 
 def _live(w):
     return w.row("Al", "Bo", CARD, status="live")
+
+
+def _no_status(w):
+    row = w.row("Al", "Bo", CARD)
+    w.quiet("UPDATE matches SET status = NULL WHERE id = %s", row)  # the column's CHECK lets NULL through
+    return row
+
+
+def _no_status_on_a_pinned_duplicate(w):
+    k = w.fork()
+    w.quiet("UPDATE matches SET status = NULL WHERE id = %s", k["fork"])
+    return k["fork"]
 
 
 def _no_home_fighter(w):
@@ -762,6 +835,88 @@ def _split_fighter_with_the_same_athlete_id(w):
     return d
 
 
+def _other_bout_against_nobody(w, side):
+    # Al's other bout on the card is finished, and its other side has NO fighter row (the column is nullable):
+    # an unknown opponent may be Bo under a second row, so the dropped bout is held, never deleted
+    (d,) = w.drop(("Al", "Bo", "111"))
+    home, away = (None, w.f["Al"]) if side == "home" else (w.f["Al"], None)
+    w.exec(
+        "INSERT INTO matches (league_id, home_team_id, away_team_id, match_date, status, season, home_score, "
+        "away_score, updated_at) VALUES (%s, %s, %s, %s, 'finished', '2026', 0, 1, %s)",
+        w.league,
+        home,
+        away,
+        CARD,
+        OLD,
+    )
+    return d
+
+
+def _other_bout_whose_home_fighter_is_missing(w):
+    return _other_bout_against_nobody(w, "home")
+
+
+def _other_bout_whose_away_fighter_is_missing(w):
+    return _other_bout_against_nobody(w, "away")
+
+
+def _dropped_with_no_updated_at(w):
+    (d,) = w.drop(("Al", "Bo", "111"))
+    w.quiet("UPDATE matches SET updated_at = NULL WHERE id = %s", d)
+    return d
+
+
+def _pinned_duplicate_with_no_updated_at(w):
+    k = w.fork()
+    w.quiet("UPDATE matches SET updated_at = NULL WHERE id = %s", k["fork"])
+    return k["fork"]
+
+
+def _void_rec(w, row):
+    """A rec filed on `row` that the grader voided 72 h after the cancelled row's kickoff (no proof asked)."""
+    rec = w.rec(w.prediction(row), row, "pending")
+    with w.cur() as cur:
+        assert gcm.void_recs_on_cancelled_matches(cur) == (1, 0)
+    w.conn.commit()
+    assert w.one("SELECT status, actual_result FROM betting_recommendations WHERE id = %s", rec) == {
+        "status": "void",
+        "actual_result": "void: match cancelled",
+    }
+    return row
+
+
+def _redrawn_with_a_void_rec(w):
+    return _void_rec(w, _redrawn(w))
+
+
+def _fought_bout_left_cancelled_with_a_void_rec(w):
+    # the shape prod's Bashi v Calderon was left in (a re-draw release, the NEW ESPN id on it), had it carried a rec
+    return _void_rec(w, _redrawn_still_holding_an_espn_id(w))
+
+
+def _operator_cancel_with_a_void_rec(w):
+    return _void_rec(w, _operator_cancel(w))
+
+
+def _espn_status_cancel_with_a_void_rec(w):
+    return _void_rec(w, _espn_status_cancel(w))
+
+
+def _operator_cancel_with_a_history_row(w):
+    row = _operator_cancel(w)
+    w.history(row)
+    return row
+
+
+def _dropped_then_stamped_with_an_espn_id_and_a_void_rec(w):
+    return _void_rec(w, _dropped_then_stamped_with_an_espn_id(w))
+
+
+def _split_fighter_with_a_void_rec(w):
+    # the bout WAS fought, as Al v Bo Two: the rec on the dropped row must not make it a quiet keeper
+    return _void_rec(w, _split_fighter(w))
+
+
 ANOMALIES = [
     (_open_rec_on_a_dropped_row, "open_rec"),
     (_open_rec_via_a_prediction, "open_rec"),
@@ -770,6 +925,8 @@ ANOMALIES = [
     (_label_whose_twin_is_another_pairing, "orphan_label_inconsistent"),
     (_postponed, "stale_postponed"),
     (_live, "stale_live"),
+    (_no_status, "stale_unknown_status"),
+    (_no_status_on_a_pinned_duplicate, "stale_unknown_status"),
     (_no_home_fighter, "missing_fighter"),
     (_rec_filed_on_the_duplicate, "rec_filed_on_duplicate"),
     (_history_filed_on_the_duplicate, "rec_filed_on_duplicate"),
@@ -790,6 +947,18 @@ ANOMALIES = [
     (_split_fighter, "possible_second_spelling"),
     (_split_fighter_ours_without_an_id, "possible_second_spelling"),
     (_split_fighter_with_the_same_athlete_id, "possible_second_spelling"),
+    (_other_bout_whose_home_fighter_is_missing, "possible_second_spelling"),
+    (_other_bout_whose_away_fighter_is_missing, "possible_second_spelling"),
+    (_dropped_with_no_updated_at, "no_updated_at"),
+    (_pinned_duplicate_with_no_updated_at, "no_updated_at"),
+    # a rec filed on a cancelled row is never a reason to keep it quietly: the same anomaly as without the rec
+    (_redrawn_with_a_void_rec, "redrawn_unproven"),
+    (_fought_bout_left_cancelled_with_a_void_rec, "redrawn_unproven"),
+    (_operator_cancel_with_a_void_rec, "cancel_unproven"),
+    (_espn_status_cancel_with_a_void_rec, "cancel_unproven"),
+    (_operator_cancel_with_a_history_row, "cancel_unproven"),
+    (_dropped_then_stamped_with_an_espn_id_and_a_void_rec, "dropped_with_espn_id"),
+    (_split_fighter_with_a_void_rec, "possible_second_spelling"),
 ]
 
 
@@ -803,12 +972,132 @@ def test_an_anomaly_is_reported_with_its_remedy_and_nothing_is_written(w, caplog
     assert out.code == 3 and out.cause == "1 anomaly held"
     assert w.fingerprint() == before and w.archives() == []
     (line,) = [r.getMessage() for r in caplog.records if f"ROW {row} " in r.getMessage()]
-    assert line.endswith(f"— {msc.REMEDIES[reason]}") and f"-> ANOMALY {reason}" in line
+    (p,) = [p for p in out.plan if p.facts.id == row]
+    sentence = msc.remedy(p)
+    assert line.endswith(f"— {sentence}") and f"-> ANOMALY {reason}" in line
+    assert "<dates>" not in sentence and "<twin>" not in sentence  # the row's own days and twin, not a placeholder
+    if reason not in ("open_rec", "unpinned_duplicate"):  # those two word the sentence by the row's facts
+        assert sentence == msc.REMEDIES[reason].replace("<dates>", msc.card_days(p.facts.match_date))
 
 
-def test_the_anomaly_scenarios_reach_every_reason_but_the_unknown_status():
-    # 'stale_unknown_status' cannot exist in this schema: matches.status has a CHECK over five values
-    assert {reason for _b, reason in ANOMALIES} == set(msc.REMEDIES) - {"stale_unknown_status"}
+def test_the_anomaly_scenarios_reach_every_reason():
+    # 'stale_unknown_status' is a row with NO status: the column's CHECK names five values and lets NULL through
+    assert {reason for _b, reason in ANOMALIES} == set(msc.REMEDIES)
+
+
+# ── a remedy names a tool that plans THIS row ─────────────────────────
+#
+# The sentence is only worth printing if the tool it names does something for the row. These run the two
+# operator tools' own planning (read-only) over the same database and compare.
+
+
+def _remedy(out, match_id) -> str:
+    (p,) = [p for p in out.plan if p.facts.id == match_id]
+    return msc.remedy(p)
+
+
+def _rec_repair_plan(w, tmp_path) -> dict:
+    """repair_stranded_recs.py --sport mma, dry run: its PLAN counts."""
+    res = rsr.run(w.conn, ["mma"], stale_after_hours=96, out_csv=str(tmp_path / f"rsr_{uuid.uuid4().hex}.csv"))
+    w.conn.rollback()
+    return res["plan"]
+
+
+def _orphan_tool_plan(w) -> dict[str, tuple[str, str]]:
+    """repair_fixture_orphans.py --sport mma, dry run: {match id: (action, twin id)}."""
+    with w.cur() as cur:
+        cur.execute(rfo.LIST_CANDIDATES_SQL, ("mma", rfo.CANDIDATE_STATUSES["mma"], datetime.now(timezone.utc), "96"))
+        candidates = [dict(r) for r in cur.fetchall()]
+        planned = rfo.plan(
+            candidates,
+            lambda c: rsr.find_twins(cur, c["id"], c["home_team_id"], c["away_team_id"], c["match_date"], 72),
+            rfo.policy_for("mma", False),
+        )
+    w.conn.rollback()
+    return {e["match_id"]: (e["action"], e.get("twin_id") or "") for e in planned["entries"]}
+
+
+def test_an_open_rec_on_a_duplicate_of_a_scored_bout_is_sent_to_the_rec_repair_which_plans_it(w, tmp_path):
+    k = w.fork(rec=None)
+    w.rec(w.prediction(k["fork"]), k["fork"], "pending")
+    out = w.run()
+    assert decision(out, k["fork"]) == ("ANOMALY", "open_rec")
+    assert _remedy(out, k["fork"]) == (
+        f"an open rec sits on a stale duplicate of a finished bout: settle it from the twin {k['twin']} with "
+        "repair_stranded_recs.py --sport mma (dry run, then --apply); never acked"
+    )
+    planned = _rec_repair_plan(w, tmp_path)
+    assert (planned["candidates"], planned["settle"], planned["no_twin"]) == (1, 1, 0)
+
+
+def test_an_open_rec_on_a_bout_with_no_result_is_sent_to_the_backfill_not_to_a_tool_that_plans_nothing(
+    w, tmp_path, monkeypatch
+):
+    """A stale 'scheduled' row with a pending rec and no finished twin (its card's results were missed, or the
+    card proved nothing about it). The old sentence named repair_stranded_recs.py, which plans nothing here and
+    refuses --void-no-twin for MMA, and open_rec can never be acked: a daily exit 3 with no way out."""
+    row = w.row("Al", "Bo", CARD)
+    w.rec(w.prediction(row), row, "pending")
+    out = w.run()
+    assert decision(out, row) == ("ANOMALY", "open_rec")
+    sentence = _remedy(out, row)
+    assert sentence == msc.OPEN_REC_BACKFILL.replace("<dates>", msc.card_days(CARD))
+    assert f"backfill_results.py --sport mma --dates {msc.card_days(CARD)} (dry run" in sentence
+    assert "repair_stranded_recs" not in sentence and sentence.endswith("never acked")
+    planned = _rec_repair_plan(w, tmp_path)
+    assert (planned["candidates"], planned["settle"], planned["void_no_twin"], planned["no_twin"]) == (1, 0, 0, 1)
+    with pytest.raises(rsr.UnsafeRequest, match="--void-no-twin is refused for mma"):
+        rsr.run(w.conn, ["mma"], stale_after_hours=96, void_no_twin=True, out_csv=str(tmp_path / "void.csv"))
+    w.conn.rollback()
+
+    # what the backfill does for it (backfill_results.settle's two steps): ESPN's card lists the bout as fought,
+    # the result takes, and the grader settles the rec on it
+    monkeypatch.setattr(fu, "espn_core_result", lambda *a: pytest.fail("no network call in a test"))
+    with w.cur() as cur:
+        assert fu.record_results(cur, MMA, w.league, [_card("600", _comp("7000", CARD, "Al", "Bo"))], "ufc") == 1
+        for match in gcm.list_finished_matches(cur, 0, row):
+            assert gcm.grade_match(cur, match)["recs_settled"] == 1
+    w.conn.commit()
+    assert w.match(row)["status"] == "finished"
+    assert w.one("SELECT status FROM betting_recommendations WHERE match_id = %s", row)["status"] == "won"
+    assert w.run().plan == []
+
+
+def test_an_open_rec_no_tool_plans_is_not_sent_to_one(w, tmp_path):
+    # a duplicate of a bout fought to NO winner (repair_stranded_recs wants both scores), and a 'placed' rec on a
+    # duplicate of a scored one (it reads only 'pending'): the sentence says so and names what unblocks it
+    k = w.fork(rec=None, twin_scores=(None, None), metadata={"no_winner": "draw", "result_source": "espn_scoreboard"})
+    w.rec(w.prediction(k["fork"]), k["fork"], "pending")
+    placed = w.fork(home="Lu", away="Go", rec=None)
+    w.rec(w.prediction(placed["fork"]), placed["fork"], "placed")
+    out = w.run()
+    for row in (k["fork"], placed["fork"]):
+        assert decision(out, row) == ("ANOMALY", "open_rec") and _remedy(out, row) == msc.OPEN_REC_MANUAL
+    planned = _rec_repair_plan(w, tmp_path)  # it sees the pending one, finds no twin; the placed one not at all
+    assert (planned["candidates"], planned["settle"], planned["no_twin"]) == (1, 0, 1)
+    # the first thing the sentence names: the placed rec set back to pending is then the rec repair's
+    w.exec("UPDATE betting_recommendations SET status = 'pending' WHERE match_id = %s", placed["fork"])
+    out = w.run()
+    assert _remedy(out, placed["fork"]).startswith("an open rec sits on a stale duplicate of a finished bout: settle")
+    assert _rec_repair_plan(w, tmp_path)["settle"] == 1
+
+
+def test_the_unpinned_duplicate_remedy_names_the_action_the_orphan_tool_plans(w):
+    """The sentence tells the operator to pin the row with --expect-rows: the action it names must be the one the
+    tool plans, or the pinned apply refuses. For a duplicate of a bout with no winner the tool sees no twin."""
+    scored = w.fork(rec=None)
+    draw = w.fork(home="Ga", away="Ka", rec=None, twin_scores=(None, None), metadata={"no_winner": "draw"})
+    out = w.run()
+    for k in (scored, draw):
+        assert decision(out, k["fork"]) == ("ANOMALY", "unpinned_duplicate")
+    tool = _orphan_tool_plan(w)
+    assert tool[scored["fork"]] == ("merge_delete", scored["twin"])
+    assert "listing exactly this row as merge_delete" in _remedy(out, scored["fork"])
+    assert f"grade_completed_matches.py --match-id {scored['twin']};" in _remedy(out, scored["fork"])
+    assert tool[draw["fork"]] == ("delete_no_twin", "")
+    sentence = _remedy(out, draw["fork"])
+    assert sentence == msc.UNPINNED_NO_WINNER.replace("<twin>", draw["twin"])
+    assert "listing exactly this row as delete_no_twin" in sentence and "merge_delete" not in sentence
 
 
 def test_a_replacement_opponent_with_a_different_athlete_id_does_not_hold_the_delete(w):
@@ -862,6 +1151,50 @@ def test_a_dropped_row_whose_bout_was_fought_as_a_draw_on_another_row_is_never_d
     assert out.code == 3 and decision(out, d) == ("ANOMALY", "unpinned_duplicate") and w.match(d) is not None
 
 
+# ── the three windows, both sides of each ─────────────────────────────
+
+
+@pytest.mark.parametrize("hours, retired", [(72, True), (73, False), (-72, True), (-73, False)])
+def test_a_finished_row_outside_the_twin_window_is_no_twin(w, hours, retired):
+    """The window is the only thing that says WHICH finished row a duplicate is retired onto: without it an
+    earlier fight of a rematch, months away, would be the 'twin' a stale row is labelled a duplicate of."""
+    k = w.fork(hours=hours)
+    out = w.run(apply=True)
+    if retired:  # the bound is inclusive, on both sides
+        assert out.code == 0 and out.retired == 1 and decision(out, k["fork"]) == ("RETIRE", "pinned_duplicate")
+        assert w.match(k["fork"])["metadata"]["orphan_of"] == k["twin"]
+    else:  # 73 h away, either side: not this bout's result, and (PAIR_WINDOW_HOURS 72) not a pair row either
+        assert out.code == 3 and out.retired == 0 and decision(out, k["fork"]) == ("ANOMALY", "scheduled_no_result")
+        row = w.match(k["fork"])
+        assert row["status"] == "scheduled" and row["metadata"] == {}
+
+
+def test_the_twin_window_is_the_runs_own(w):
+    k = w.fork(hours=30)
+    out = w.run(apply=True, twin_window_hours=24)  # asked with a narrower window: the finished row is no twin
+    assert out.retired == 0 and decision(out, k["fork"]) == ("ANOMALY", "pair_row_nearby")
+    assert w.match(k["fork"])["status"] == "scheduled"
+    out = w.run(apply=True, twin_window_hours=30)
+    assert out.code == 0 and out.retired == 1
+
+
+@pytest.mark.parametrize("hours, held", [(72, True), (73, False), (-72, True), (-73, False)])
+def test_the_pair_window_has_two_bounds(w, hours, held):
+    (d,) = w.drop(("Al", "Bo", "111"))
+    w.finished("Al", "Bo", CARD + timedelta(hours=hours), scores=(None, None))  # no result: a pair row, not a twin
+    out = w.run()
+    assert decision(out, d) == (("ANOMALY", "pair_row_nearby") if held else ("DELETE", "dropped_from_card"))
+
+
+@pytest.mark.parametrize("hours, held", [(24, True), (25, False), (-24, True), (-25, False)])
+def test_the_other_bout_window_has_two_bounds(w, hours, held):
+    w.fighter("Zed", espn=None)  # no athlete id: a bout against him nearby is a second-spelling question
+    (d,) = w.drop(("Al", "Bo", "111"))
+    w.finished("Al", "Zed", CARD + timedelta(hours=hours))
+    out = w.run()
+    assert decision(out, d) == (("ANOMALY", "possible_second_spelling") if held else ("DELETE", "dropped_from_card"))
+
+
 # ── selection ─────────────────────────────────────────────────────────
 
 
@@ -886,14 +1219,52 @@ def test_only_stale_unfinished_mma_rows_are_ever_read(w):
     future = w.row("Gi", "Ha", NOW + timedelta(days=7), status="cancelled", metadata={"redrawn_espn_id": "1"})
     before = w.fingerprint()
 
-    out = w.run(apply=True)
+    # as_of=NOW: the rows are dated from this module's import-time clock, and the 95 h row is one hour from the
+    # floor. Measured from the database's now() it would turn stale (and fail this test) on a machine that was
+    # suspended, or stalled for an hour, between the import and this test.
+    out = w.run(apply=True, as_of=NOW)
     assert out.code == 0 and out.plan == [] and w.fingerprint() == before
     for row_id in (revived, young, future, *others.values()):
         assert w.match(row_id) is not None
     # one hour later the young row is stale, and only it
     w.quiet("UPDATE matches SET match_date = match_date - interval '2 hours' WHERE id = %s", young)
-    out = w.run()
+    out = w.run(as_of=NOW)
     assert [p.facts.id for p in out.plan] == [young] and decision(out, young) == ("DELETE", "dropped_from_card")
+
+
+def test_a_row_with_no_league_is_out_of_scope_and_one_with_no_status_is_reported(w):
+    # Nothing in the pipeline writes either shape; the columns allow both. Without a league a row has no sport,
+    # so this tool (MMA rows only) never reads it: the documented limit. Without a status it is MMA and stale:
+    # `status <> 'finished'` is NULL for it, and the row used to be skipped without a word.
+    stray = w.row("Cy", "Di", CARD)
+    w.quiet("UPDATE matches SET league_id = NULL WHERE id = %s", stray)
+    blank = w.row("Al", "Bo", CARD)
+    w.quiet("UPDATE matches SET status = NULL WHERE id = %s", blank)
+    out = w.run(apply=True)
+    assert [p.facts.id for p in out.plan] == [blank] and out.code == 3
+    assert decision(out, blank) == ("ANOMALY", "stale_unknown_status")
+    (p,) = out.plan
+    assert f"ROW {blank} Al v Bo {CARD:%Y-%m-%dT%H:%MZ} no-status -> ANOMALY stale_unknown_status" == msc.row_line(p)
+    assert w.match(stray) is not None and w.match(blank)["status"] is None  # neither is ever written
+
+
+def test_a_row_with_no_status_still_holds_the_bouts_around_it(w):
+    # `o.status <> 'cancelled'` is NULL for a row with no status: it used to vanish from the pair rows and from
+    # a fighter's other bouts, the two facts that keep a dropped bout from being deleted.
+    w.fighter("Zed", espn=None)  # no athlete id: a bout against him nearby is a second-spelling question
+    (paired,) = w.drop(("Al", "Bo", "111"))
+    (spelled,) = w.drop(("Ed", "Fy", "112"), event="601")
+    pair = w.row("Bo", "Al", CARD + timedelta(hours=2))  # the pairing again, the other order, never resulted
+    other = w.row("Ed", "Zed", CARD + timedelta(hours=1))  # Ed's other bout that night
+    assert decision(w.run(), paired) == ("ANOMALY", "pair_row_nearby")
+    assert decision(w.run(), spelled) == ("ANOMALY", "possible_second_spelling")
+    w.quiet("UPDATE matches SET status = NULL WHERE id = ANY(%s::uuid[])", [pair, other])
+    out = w.run(apply=True)
+    assert out.code == 3 and out.cause == "4 anomalies held" and out.deleted == 0
+    assert decision(out, paired) == ("ANOMALY", "pair_row_nearby")
+    assert decision(out, spelled) == ("ANOMALY", "possible_second_spelling")
+    assert {decision(out, row) for row in (pair, other)} == {("ANOMALY", "stale_unknown_status")}
+    assert w.match(paired) is not None and w.match(spelled) is not None
 
 
 def test_as_of_moves_the_floor_back(w):
@@ -915,20 +1286,83 @@ def test_the_dry_run_writes_nothing_and_reads_in_a_read_only_transaction(w, monk
     real = msc.load_facts
 
     def spy(cur, *args):
-        cur.execute("SHOW transaction_read_only")
-        read_only = cur.fetchone()["transaction_read_only"]
-        cur.execute("SHOW transaction_isolation")
-        seen.append((read_only, cur.fetchone()["transaction_isolation"]))
+        shown = []
+        for setting in ("transaction_read_only", "transaction_isolation", "lock_timeout", "statement_timeout"):
+            cur.execute(f"SHOW {setting}")
+            shown.append(cur.fetchone()[setting])
+        seen.append(tuple(shown))
         return real(cur, *args)
 
     monkeypatch.setattr(msc, "load_facts", spy)
     before = w.fingerprint()
     out = w.run()
     assert out.code == 3 and counts(out) == plan(delete=1, retire=1, anomaly=1)
-    assert seen == [("on", "repeatable read")] and w.fingerprint() == before and w.archives() == []
+    # the plan's read carries the same two timeouts as the write: a lock a migration holds ends it, bounded
+    read = ("on", "repeatable read", "10s", "1min")
+    assert seen == [read] and w.fingerprint() == before and w.archives() == []
     out = w.run(apply=True)
     assert out.code == 3 and (out.deleted, out.retired) == (1, 1)
-    assert seen == [("on", "repeatable read")] * 2 + [("off", "repeatable read")]
+    assert seen == [read] * 2 + [("off", "repeatable read", "10s", "1min")]
+    assert (msc.LOCK_TIMEOUT, msc.STATEMENT_TIMEOUT) == ("10s", "60s")
+    with w.cur() as cur:  # SET LOCAL: nothing of either timeout outlives the tool's transactions
+        cur.execute("SHOW lock_timeout")
+        assert cur.fetchone()["lock_timeout"] == "0"
+    w.conn.rollback()
+
+
+def test_a_plan_read_behind_a_table_lock_is_exit_1_within_the_lock_timeout_not_an_unbounded_wait(
+    w, dsn, monkeypatch, caplog
+):
+    """A migration, a VACUUM FULL or a wrapper's DDL holds matches. The read used to wait for it without a bound:
+    under the DAG until `timeout 300` killed it (124, no line, no page), by hand for ever — and an --apply that an
+    operator believed cancelled would plan and write once the lock cleared."""
+    (d,) = w.drop(("Al", "Bo", "111"))
+    monkeypatch.setattr(msc, "LOCK_TIMEOUT", "300ms")
+    other = psycopg2.connect(**dsn)
+    try:
+        with other.cursor() as oc:
+            oc.execute("LOCK TABLE matches IN ACCESS EXCLUSIVE MODE")
+        for apply in (False, True):
+            caplog.clear()
+            started = time.monotonic()
+            with caplog.at_level(logging.ERROR, logger=LOG):
+                out = w.run(apply=apply)
+            assert time.monotonic() - started < 10
+            assert out.code == 1 and out.plan == [] and (out.deleted, out.retired) == (0, 0)
+            assert out.cause.startswith("reading the plan failed: canceling statement due to lock timeout")
+            assert "the database is busy" in out.cause and "the next run retries" in out.cause
+            assert "ERROR: reading the plan failed" in caplog.text and "nothing written" in caplog.text
+    finally:
+        other.rollback()
+        other.close()
+    assert w.match(d) is not None and w.archives() == []
+    assert w.run(apply=True).deleted == 1  # the lock is gone: the next run goes through
+
+
+def test_a_statement_that_runs_past_the_statement_timeout_ends_the_plan_read(w, monkeypatch):
+    w.drop(("Al", "Bo", "111"))
+    monkeypatch.setattr(msc, "STATEMENT_TIMEOUT", "200ms")
+    monkeypatch.setattr(msc, "RECS_BY_MATCH_SQL", "SELECT %(ids)s::text AS row_id, 'void' AS status FROM pg_sleep(5)")
+    started = time.monotonic()
+    out = w.run()
+    assert time.monotonic() - started < 4
+    assert out.code == 1 and out.cause.startswith("reading the plan failed: canceling statement due to statement")
+    assert w.one("SELECT 1 AS ok")["ok"] == 1  # rolled back: the connection is not left in a failed transaction
+
+
+def test_a_plan_that_cannot_be_read_is_exit_1_in_both_modes_and_leaves_the_connection_usable(w, caplog):
+    """A facts statement the database rejects (here: a table renamed away, as after a schema change) must be a
+    red task, never a green one with an empty plan."""
+    (d,) = w.drop(("Al", "Bo"))
+    w.exec("ALTER TABLE odds_snapshots RENAME TO odds_snapshots_gone")
+    for apply in (False, True):
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger=LOG):
+            out = w.run(apply=apply)
+        assert out.code == 1 and out.cause.startswith("reading the plan failed: ") and out.plan == []
+        assert 'relation "odds_snapshots" does not exist' in out.cause
+        assert "ERROR: reading the plan failed" in caplog.text
+    assert w.one("SELECT 1 AS ok")["ok"] == 1 and w.match(d) is not None and w.archives() == []
 
 
 def test_the_safe_writes_commit_and_the_run_still_exits_3_for_an_anomaly(w, caplog):
@@ -1161,34 +1595,76 @@ def _r_twin_pair(w, k):
     w.quiet("UPDATE matches SET home_team_id = %s WHERE id = %s", w.f["Xa"], k["twin"])
 
 
+# The second half of a guard that has two: a case per half, or the half its one case does not break can be
+# weakened (not removed) without a test noticing.
+def _r_status_allowed_live(w, k):
+    w.quiet("UPDATE matches SET status = 'live' WHERE id = %s", k["fork"])
+    return {"status": "live"}  # even a plan that saw it live
+
+
+def _r_open_rec_placed(w, k):
+    w.exec("UPDATE betting_recommendations SET status = 'placed' WHERE id = %s", k["rec"])
+
+
+def _r_recs_on_twin_filed_nowhere(w, k):  # match_id NULL: `<>` would let it through, IS DISTINCT FROM does not
+    w.exec("UPDATE betting_recommendations SET match_id = NULL WHERE id = %s", k["rec"])
+
+
+def _r_twin_pair_away(w, k):
+    w.quiet("UPDATE matches SET away_team_id = %s WHERE id = %s", w.f["Xa"], k["twin"])
+
+
+def _r_twin_window(w, k, hours):
+    """The twin sits `hours` from the row, outside the 72 h twin window, and the plan's values say so too (a plan
+    that somehow saw it there): every other guard passes, only the window's own predicate refuses."""
+    kickoff = CARD + timedelta(hours=hours)
+    w.quiet("UPDATE matches SET match_date = %s WHERE id = %s", kickoff, k["twin"])
+    return {"twin_match_date": kickoff}
+
+
+def _r_twin_window_after(w, k):
+    return _r_twin_window(w, k, 73)
+
+
+def _r_twin_window_before(w, k):
+    return _r_twin_window(w, k, -73)
+
+
 RETIRE_GUARD_CASES = {
-    "sport": _r_sport,
-    "status": _r_status,
-    "status_allowed": _r_status_allowed,
-    "match_date": _r_match_date,
-    "home": _r_home,
-    "away": _r_away,
-    "updated_at": _r_updated_at,
-    "floor": _r_floor,
-    "no_orphan_label": _r_orphan,
-    "no_espn_id": _r_espn,
-    "no_rec_by_match": _r_rec_by_match,
-    "no_history_by_match": _r_history,
-    "pinned": _r_pinned,
-    "no_open_rec": _r_open_rec,
-    "recs_on_twin": _r_recs_on_twin,
-    "twin_finished": _r_twin_finished,
-    "twin_kickoff": _r_twin_kickoff,
-    "twin_pair": _r_twin_pair,
+    "sport": [_r_sport],
+    "status": [_r_status],
+    "status_allowed": [_r_status_allowed, _r_status_allowed_live],
+    "match_date": [_r_match_date],
+    "home": [_r_home],
+    "away": [_r_away],
+    "updated_at": [_r_updated_at],
+    "floor": [_r_floor],
+    "no_orphan_label": [_r_orphan],
+    "no_espn_id": [_r_espn],
+    "no_rec_by_match": [_r_rec_by_match],
+    "no_history_by_match": [_r_history],
+    "pinned": [_r_pinned],
+    "no_open_rec": [_r_open_rec, _r_open_rec_placed],
+    "recs_on_twin": [_r_recs_on_twin, _r_recs_on_twin_filed_nowhere],
+    "twin_finished": [_r_twin_finished],
+    "twin_kickoff": [_r_twin_kickoff],
+    "twin_pair": [_r_twin_pair, _r_twin_pair_away],
+    "twin_window": [_r_twin_window_after, _r_twin_window_before],
 }
+RETIRE_CASES = [(guard, change) for guard, changes in sorted(RETIRE_GUARD_CASES.items()) for change in changes]
 
 
 def test_every_retire_guard_has_a_case():
     assert set(RETIRE_GUARD_CASES) == {name for name, _sql in msc.RETIRE_GUARDS}
+    assert all(RETIRE_GUARD_CASES.values())
 
 
-@pytest.mark.parametrize("guard", sorted(RETIRE_GUARD_CASES))
-def test_the_retire_refuses_a_row_that_fails_one_guard_and_only_that_guard_stops_it(w, guard):
+@pytest.mark.parametrize(
+    "guard, change",
+    RETIRE_CASES,
+    ids=[f"{guard}-{change.__name__.removeprefix('_r_')}" for guard, change in RETIRE_CASES],
+)
+def test_the_retire_refuses_a_row_that_fails_one_guard_and_only_that_guard_stops_it(w, guard, change):
     k = _retire_world(w)
     p = _planned(w, k["fork"])
     assert p.decision == msc.Decision("RETIRE", "pinned_duplicate", k["twin"])
@@ -1198,7 +1674,7 @@ def test_the_retire_refuses_a_row_that_fails_one_guard_and_only_that_guard_stops
         assert [r["id"] for r in cur.fetchall()] == [k["fork"]]
     w.conn.rollback()
 
-    params.update(RETIRE_GUARD_CASES[guard](w, k) or {})
+    params.update(change(w, k) or {})
     before = w.fingerprint()
     with w.cur() as cur:
         cur.execute(msc.RETIRE_SQL, params)
@@ -1491,6 +1967,36 @@ def test_a_backup_refusal_outranks_an_anomaly(w):
     assert w.run(apply=True).code == 4 and w.run().code == 3
 
 
+def test_the_dumps_age_is_measured_from_the_real_clock_never_from_as_of(w, caplog):
+    """--as-of moves the staleness floor, not the clock a backup is judged by: an apply run "as of three days
+    ago" must not take an 80-hour-old dump for an 8-hour-old one and write on it."""
+    (d,) = w.drop(("Al", "Bo"))
+    _only_dump(w).unlink()
+    w.dump(age_hours=80)
+    as_of = datetime.now(timezone.utc) - timedelta(days=3)
+    before = w.fingerprint()
+    with caplog.at_level(logging.INFO, logger=LOG):
+        out = w.run(apply=True, as_of=as_of)
+    assert counts(out) == plan(delete=1)  # the row is stale as of then, too
+    assert out.code == 4 and "is 80.0 h old, over the 30 h limit" in out.cause
+    assert w.fingerprint() == before and w.match(d) is not None and w.archives() == []
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=LOG):
+        assert w.run(as_of=as_of).code == 0  # the dry run says the same, for information
+    assert "BACKUP would refuse: " in caplog.text and "is 80.0 h old" in caplog.text
+
+
+def test_an_anomaly_still_exits_3_when_every_planned_write_waits_for_the_backup(w, caplog):
+    (d,) = w.drop(("Al", "Bo", "111"), age=False)  # cancelled after the dump: it waits
+    lost = w.row("Ed", "Fy", CARD)  # scheduled_no_result
+    with caplog.at_level(logging.INFO, logger=LOG):
+        out = w.run(apply=True)
+    assert counts(out) == plan(wait=1, anomaly=1) and (out.deleted, out.retired) == (0, 0)
+    assert out.code == 3 and out.cause == "1 anomaly held"  # nothing was written, and the anomaly still pages
+    assert "DONE deleted=0 retired=0 (every planned write waits for the next backup)" in caplog.text
+    assert w.match(d) is not None and w.match(lost)["status"] == "scheduled" and w.archives() == []
+
+
 def test_no_network_call_is_made_inside_a_transaction(w, monkeypatch):
     w.drop(("Al", "Bo"))
     seen = []
@@ -1557,6 +2063,35 @@ def test_the_archive_is_on_disk_complete_and_pending_before_the_first_write(w, m
     assert seen["name"] == out.archive.name + ".pending" and w.archives() == [out.archive.name]
     assert read_archive(out.archive) == seen["lines"]  # the committed archive is that same file, renamed
     assert out.archive.name.startswith("mma_stale_bout_cleanup_") and f"_{os.getpid()}.jsonl.gz" in out.archive.name
+
+
+def test_the_archive_and_its_directory_are_fsynced_before_the_first_write_and_again_after_the_rename(w, monkeypatch):
+    """The archive is the reversal record: after a power loss it must be on disk whenever the rows are gone. So
+    the file is fsynced, then its directory (the new name), both BEFORE the first write statement; and the
+    directory once more after COMMIT, when the name loses .pending."""
+    w.drop(("Al", "Bo", "111"))
+    synced: list[str] = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        st = os.fstat(fd)
+        for p in [w.backups, *w.backups.iterdir()]:
+            if os.path.samestat(st, os.stat(p)):
+                synced.append("directory" if p == w.backups else p.name.rsplit(".", 1)[-1])
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    at_first_write = {}
+    real_delete = msc.run_delete
+
+    def spy(cur, rows, *args):
+        at_first_write["synced"] = list(synced)
+        return real_delete(cur, rows, *args)
+
+    monkeypatch.setattr(msc, "run_delete", spy)
+    assert w.run(apply=True).code == 0
+    assert at_first_write["synced"] == ["pending", "directory"]
+    assert synced == ["pending", "directory", "directory"]
 
 
 def test_an_archive_name_that_is_taken_stops_the_run_and_the_file_is_left_alone(w, monkeypatch, caplog):
@@ -1634,6 +2169,81 @@ def test_the_archive_is_complete_against_this_databases_foreign_key_catalog(w):
         assert w.q(f"SELECT 1 FROM {table} WHERE {col} = %s", d) == []
         assert len(w.q(f"SELECT 1 FROM {table} WHERE {col} = %s", keep)) == len(expected[table]), table
     assert len(w.q("SELECT 1 FROM zz_marks")) == 2  # the waiting row's marks
+
+
+def _reverse(w, archive: Path):
+    """OPERATIONS.md, "The archive, and reversing a run", to the letter: every line back in file order, each row
+    with its own id, through the statement that section gives; a RETIRE by its UPDATE."""
+    with w.cur() as cur:
+        for line in read_archive(archive):
+            if line["table"] == "matches" and line["action"] == "RETIRE":
+                cur.execute(
+                    "UPDATE matches SET status = %s, metadata = metadata - 'orphan_of' - 'orphan_note' WHERE id = %s",
+                    (line["row"]["status"], line["row"]["id"]),
+                )
+            else:
+                table = psycopg2.extensions.quote_ident(line["table"], cur)
+                cur.execute(
+                    f"INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, %s::jsonb)",
+                    (json.dumps(line["row"]),),
+                )
+    w.conn.commit()
+
+
+def _without(fingerprint: str, row_id: str, column: str) -> list:
+    tables = json.loads(fingerprint)
+    for rows in tables:
+        for row in rows:
+            if row.get("id") == row_id:
+                row.pop(column, None)
+    return tables
+
+
+def test_a_reversed_run_is_planned_again_unless_its_rows_are_held_on_the_ack_list(w, caplog):
+    """A delete or a label undone by hand leaves the row exactly as the tool found it, so the next run plans it
+    again: the reversed delete at once (its archived updated_at is old), the reversed label after one night of
+    soak. Until the ack list could hold a WRITE there was no way to keep such a row but to leave the DAG paused."""
+    (d,) = w.drop(("Al", "Bo", "111"))
+    for version in ("v1", "v2"):
+        w.prediction(d, version)
+    w.odds(d, 3)
+    w.snapshots(d, 4)
+    w.features(d, 2)
+    w.exec("INSERT INTO match_stats (match_id, team_id, possession) VALUES (%s, %s, 55.5)", d, w.f["Al"])
+    k = w.fork()
+    before = w.fingerprint()
+    out = w.run(apply=True)
+    assert out.code == 0 and (out.deleted, out.retired) == (1, 1) and w.match(d) is None
+
+    _reverse(w, out.archive)
+    # everything is back as it was, to the value; only the un-retired row's updated_at moved (the UPDATE's trigger)
+    assert _without(w.fingerprint(), k["fork"], "updated_at") == _without(before, k["fork"], "updated_at")
+    assert w.children(d) == {"predictions": 2, "odds": 3, "odds_snapshots": 4, "features_cache": 2}
+
+    again = w.run()  # an unchanged row is planned again
+    (p_delete,) = [p for p in again.plan if p.facts.id == d]
+    (p_retire,) = [p for p in again.plan if p.facts.id == k["fork"]]
+    assert p_delete.decision == msc.Decision("DELETE", "dropped_from_card")
+    assert p_retire.classified == msc.Decision("RETIRE", "pinned_duplicate", k["twin"])
+    assert p_retire.decision.action == "WAIT"  # touched today: one more night, then labelled again
+
+    # the hold: each row under the reason its ROW line prints
+    acks = {
+        d: msc.Ack(d, "dropped_from_card", "restored from the archive on 11-29: ESPN re-listed the bout; reviewed"),
+        k["fork"]: msc.Ack(k["fork"], "pinned_duplicate", "un-retired on 11-29: the twin is another fight; reviewed"),
+    }
+    state = w.fingerprint()
+    with caplog.at_level(logging.INFO, logger=LOG):
+        held = w.run(apply=True, acks=acks)
+    assert held.code == 0 and counts(held) == plan(acked=2) and (held.deleted, held.retired) == (0, 0)
+    assert w.fingerprint() == state and w.archives() == [out.archive.name]
+    assert f"ROW {d} Al v Bo {CARD:%Y-%m-%dT%H:%MZ} cancelled -> KEEP acked (dropped_from_card)" in caplog.text
+    assert f"scheduled -> KEEP acked (pinned_duplicate) twin={k['twin']}" in caplog.text
+    assert not tool_log(caplog)  # held by a person: INFO, exit 0, no stale-ack warning
+
+    # without the hold the next apply undoes the reversal: why the section says to pause the DAG first
+    undone = w.run(apply=True)
+    assert undone.deleted == 1 and w.match(d) is None and decision(undone, k["fork"]) == ("WAIT", "backup_soak")
 
 
 def test_a_reference_that_does_not_cascade_stops_the_delete_before_any_write(w, caplog):
@@ -1764,6 +2374,57 @@ def test_the_gates_pass_untouched(w):
     k = _gate_world(w)
     out = w.run(apply=True)
     assert out.code == 0 and (out.deleted, out.retired) == (1, 1) and w.match(k["bystander"])["status"] == "finished"
+
+
+REC_GATE_COLUMNS = [  # every value column of the "no rec is rewritten" fingerprint: (column, a different value)
+    ("match_id", "%(twin)s"),
+    ("prediction_id", "NULL"),
+    ("status", "'pending'"),
+    ("profit_loss", "123.45"),
+    ("actual_result", "'lost'"),
+    ("settled_at", "NOW() - interval '1 day'"),
+]
+
+
+@pytest.mark.parametrize("column, value", REC_GATE_COLUMNS, ids=[c for c, _v in REC_GATE_COLUMNS])
+def test_the_rec_gate_reads_every_column_the_design_names(w, monkeypatch, caplog, column, value):
+    """One column of one rec changes inside the write transaction, and nothing else (the table's own triggers
+    are off, so no other column moves with it): the gate must see it, column by column. A fingerprint narrowed
+    by one column would let a write that re-opens, re-settles or re-points a rec through."""
+    k = _gate_world(w)
+    w.exec("ALTER TABLE betting_recommendations DISABLE TRIGGER USER")
+    statement = f"UPDATE betting_recommendations SET {column} = {value} WHERE id = %(bystander_rec)s"
+    _after_the_writes(monkeypatch, lambda cur: cur.execute(statement, k))
+    before = w.fingerprint()
+    with caplog.at_level(logging.INFO, logger=LOG):
+        out = w.run(apply=True)
+    _rolled_back(w, out, before, caplog, "a betting_recommendations row changed")
+
+
+def test_the_rec_fingerprint_names_the_seven_columns():
+    columns = ["id"] + [c for c, _v in REC_GATE_COLUMNS]
+    assert columns == ["id", "match_id", "prediction_id", "status", "profit_loss", "actual_result", "settled_at"]
+    assert f"ROW({', '.join('r.' + c for c in columns)})::text" in " ".join(msc.COUNTS_SQL.split())
+
+
+def test_a_deadlock_is_reported_as_busy_and_the_next_run_retries(w, monkeypatch, caplog):
+    """A serialization failure, a lock timeout and a deadlock all mean the same to the operator: another session
+    was at these rows, nothing was written, tomorrow's run plans afresh."""
+    k = _gate_world(w)
+    real = msc.read_counts
+
+    def deadlock(cur):  # the server picks this session as the deadlock victim (SQLSTATE 40P01)
+        cur.execute("DO $$ BEGIN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; END $$")
+
+    monkeypatch.setattr(msc, "read_counts", deadlock)
+    before = w.fingerprint()
+    with caplog.at_level(logging.ERROR, logger=LOG):
+        out = w.run(apply=True)
+    assert out.code == 1 and (out.deleted, out.retired) == (0, 0) and w.fingerprint() == before
+    assert out.cause.startswith("busy / changed since plan; nothing written; the next run retries (deadlock detected")
+    assert "ROLLED BACK — nothing committed" in caplog.text and w.archives() == []
+    monkeypatch.setattr(msc, "read_counts", real)
+    assert w.run(apply=True).code == 0 and w.match(k["delete"]) is None
 
 
 def test_a_delete_a_guard_refused_rolls_everything_back(w, monkeypatch, caplog):
@@ -1897,6 +2558,48 @@ def test_a_commit_that_fails_leaves_the_archive_pending_and_says_the_outcome_is_
     assert "check whether they still exist" in caplog.text and "DONE" not in caplog.text
     assert w.match(k["delete"]) is not None
     assert w.run(apply=True).code == 0  # the next run plans afresh from what the database holds
+
+
+def test_a_connection_lost_inside_the_write_transaction_is_reported_as_rolled_back_with_its_cause(
+    w, dsn, monkeypatch, caplog
+):
+    """Postgres restarts, or the backend is killed, between the archive and the COMMIT. The statement raises, and
+    then ROLLBACK raises too, on the dead connection. That second error used to escape the handler: the page read
+    'InterfaceError: connection already closed', no ROLLED BACK line named the cause, and the archive stayed
+    *.pending ('outcome unknown') although COMMIT was never sent."""
+    k = _gate_world(w)
+    victim = psycopg2.connect(**dsn)  # the run's own connection; w's stays alive to look at the database
+    real = msc.run_delete
+
+    def killed(cur, rows, *args):
+        pid = victim.info.backend_pid
+        w.exec("SELECT pg_terminate_backend(%s)", pid)
+        deadline = time.monotonic() + 10
+        while w.one("SELECT count(*) AS n FROM pg_stat_activity WHERE pid = %s", pid)["n"]:
+            assert time.monotonic() < deadline, "the backend did not go away"
+            time.sleep(0.02)
+        return real(cur, rows, *args)  # the archive is written; the first write statement meets a dead server
+
+    monkeypatch.setattr(msc, "run_delete", killed)
+    before = w.fingerprint()
+    try:
+        with caplog.at_level(logging.ERROR, logger=LOG):
+            out = msc.run(victim, msc.Options(apply=True, backup_dir=w.backups))
+    finally:
+        victim.close()
+    assert out.code == 1 and (out.deleted, out.retired) == (0, 0)
+    # the cause is the statement's error (the server went away), not the rollback's
+    assert "InterfaceError" not in out.cause and not out.cause.startswith("unexpected"), out.cause
+    assert "connection" in out.cause
+    errors = tool_log(caplog, logging.ERROR)
+    assert any(line.startswith("ROLLBACK itself failed (InterfaceError: connection already closed)") for line in errors)
+    assert f"ROLLED BACK — nothing committed: {out.cause}" in errors
+    (left,) = w.archives()  # written before the first write, and COMMIT was never sent: rolled back, by name
+    assert left.endswith(".jsonl.gz.rolledback") and out.archive.name == left
+    assert f"ARCHIVE of the rolled-back attempt: {out.archive} (nothing it lists was written)" in errors
+    assert w.fingerprint() == before and w.match(k["delete"]) is not None  # the server rolled it back
+    monkeypatch.setattr(msc, "run_delete", real)
+    assert w.run(apply=True).code == 0  # the next run plans afresh and goes through
 
 
 def test_a_committed_run_whose_archive_cannot_be_renamed_names_the_file_that_is_the_record(w, monkeypatch, caplog):
