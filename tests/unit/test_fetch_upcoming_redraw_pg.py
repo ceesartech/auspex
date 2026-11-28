@@ -1171,6 +1171,22 @@ class TestStamp:
         said = [r for r in caplog.records if dropped in r.getMessage()]
         assert [r.levelname for r in said] == ["ERROR"] and "changed while cancelling" in said[0].getMessage()
 
+    def test_a_row_with_one_fighter_on_the_card_is_left_for_the_clean_up_not_for_the_orphan_tool(self, cur, caplog):
+        """An opponent change and one fighter under two rows look the same from here, and only the latter was
+        fought. repair_fixture_orphans cannot tell them apart either (it would delete the row as 'no twin'): the
+        line points at the daily clean-up's report and at the tool that folds a second spelling."""
+        league, f = self._setup(cur)
+        row = _row(cur, league, f["Cy"], f["Bo"], CARD)  # no ESPN id; Cy is on the card, against Di
+        before = _match(cur, row)
+        with caplog.at_level(logging.WARNING):
+            assert fu.cancel_dropped_bouts(cur, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 0
+        assert _match(cur, row) == before
+        said = [r for r in caplog.records if row in r.getMessage()]
+        assert [r.levelname for r in said] == ["WARNING"]
+        line = said[0].getMessage()
+        assert "left 'scheduled' for a person" in line and "mma_stale_bout_cleanup" in line
+        assert "merge_mma_fighters.py" in line and "repair_fixture_orphans" not in line
+
     @pytest.mark.parametrize("sport, league_args", OTHER_LEAGUES)
     def test_a_finished_ufc_card_never_stamps_another_leagues_release(self, cur, sport, league_args):
         """Tennis keeps a re-drawn slot final, and its re-draws are routine (25-50 a week): one whose kickoff falls

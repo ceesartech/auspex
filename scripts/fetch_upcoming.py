@@ -809,7 +809,7 @@ def insert_scheduled_match(
     """`season` labels an INSERTED row (an existing row keeps its label);
     None falls back to cfg.season_func. On the existing row of the triple a
     'finished' status stays, and so does a 'cancelled' one recorded on purpose
-    (an operator's, repair_fixture_orphans' orphan_of, a re-drawn slot's): the
+    (an operator's, a duplicate's orphan_of, a re-drawn slot's): the
     results path's rule (INSERT_FINISHED_MATCH_SQL), so the two paths never
     disagree about a cancel. Only ESPN's own cancel (ESPN_CANCELLED_SQL) and
     any other status go back to 'scheduled'. (A re-drawn MMA slot ESPN lists
@@ -827,7 +827,8 @@ def insert_scheduled_match(
 # ESPN cancels and abandons matches it later resumes, awards or replays under
 # the same id. A cancel recorded on purpose stays final — an operator's
 # (fix_unplayed_soccer_rows: no status_source), a duplicate's
-# (repair_fixture_orphans: metadata.orphan_of), a re-drawn tennis/MMA slot's
+# (metadata.orphan_of: repair_fixture_orphans, and for MMA the daily
+# mma_stale_bout_cleanup), a re-drawn tennis/MMA slot's
 # (_release_redrawn_slot: metadata.redrawn_espn_id) — and so does a row ESPN
 # only postponed before someone else cancelled it (espn_status
 # STATUS_POSTPONED). A bout ESPN dropped from a finished fight card
@@ -982,8 +983,9 @@ def insert_finished_match(
     inserted row, as in insert_scheduled_match.
 
     A 'cancelled' row is never touched (the same rule as promote_raw's
-    upsert) when that status was set on purpose, by an operator, by
-    repair_fixture_orphans or by _release_redrawn_slot: a deep results
+    upsert) when that status was set on purpose, by an operator, by a tool
+    that retired a duplicate (metadata.orphan_of: repair_fixture_orphans,
+    mma_stale_bout_cleanup) or by _release_redrawn_slot: a deep results
     backfill must not flip it to 'finished'. A cancel taken from ESPN's own
     scoreboard (ESPN_CANCELLED_SQL) is not final: an abandoned match ESPN
     later reports as final (resumed, awarded) gets its result. Returns 1 when
@@ -2593,9 +2595,10 @@ _ESPN_STATUS_RECORDED_AS = {
 # The statuses each may replace. 'finished' is never touched (a result
 # stands). A 'cancelled' row is replaced only when ESPN's own status put it
 # there (espn_cancelled: a cancel ESPN turns into a postponement); one set on
-# purpose — by an operator (an awarded match), by repair_fixture_orphans or by
-# _release_redrawn_slot — stays final here (a status never re-opens a re-drawn
-# MMA slot; ESPN listing the pairing again does, _reopen_redrawn_release).
+# purpose — by an operator (an awarded match), on a duplicate retired by label
+# (repair_fixture_orphans, mma_stale_bout_cleanup) or by _release_redrawn_slot
+# — stays final here (a status never re-opens a re-drawn MMA slot; ESPN
+# listing the pairing again does, _reopen_redrawn_release).
 _STATUS_REPLACES = {"postponed": ("scheduled", "live"), "cancelled": ("scheduled", "live", "postponed")}
 
 # Stamped on the first postponement only (never overwritten): the kickoff
@@ -3267,14 +3270,19 @@ def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dic
     A row of a finished card's window (its first to its last bout, +/-
     CARD_WINDOW_HOURS, kickoff past) is left alone when the sweep lists its
     ESPN competition id, or when its two fighters meet on the card (a
-    duplicate of a fought bout: repair_fixture_orphans / repair_stranded_recs
-    settle it from its twin). Otherwise it is cancelled when it carries an
-    ESPN id (ESPN no longer lists that competition anywhere in the sweep), or
-    — a row from before ESPN ids were stored — when neither fighter is on the
-    card at all. An unidentified row with one fighter on the card against
-    someone else is NOT cancelled: an opponent change and a fighter stored
-    under two names ('Zachary Reese' / 'Zach Reese') look the same, and only
-    the latter was fought. It is logged and left for repair_fixture_orphans.
+    duplicate of a fought bout: the daily scripts/mma_stale_bout_cleanup.py
+    retires a rec-pinned one by label and reports any other with its repair).
+    Otherwise it is cancelled when it carries an ESPN id (ESPN no longer lists
+    that competition anywhere in the sweep), or — a row from before ESPN ids
+    were stored — when neither fighter is on the card at all. An unidentified
+    row with one fighter on the card against someone else is NOT cancelled: an
+    opponent change and a fighter stored under two names ('Zachary Reese' /
+    'Zach Reese') look the same, and only the latter was fought. It is logged
+    and left 'scheduled' for a person: the daily clean-up reports it as an
+    anomaly (scheduled_no_result) once it is stale, and one fighter under two
+    rows is folded with scripts/merge_mma_fighters.py. Not for
+    repair_fixture_orphans: it cannot tell the two apart either and would
+    delete the row as 'no twin'.
     A card that proves nothing is skipped whole, for the cancel and the stamp
     alike (_card_sides): one of its competitions cannot be parsed, or did not
     resolve to two distinct team ids.
@@ -3324,8 +3332,9 @@ def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dic
             if not espn_id and pair & fighters:
                 logger.warning(
                     "%s row %s (%s v %s at %s) is not on finished card %s, but one of its fighters is, against "
-                    "someone else — an opponent change or one fighter under two names; left for "
-                    "repair_fixture_orphans",
+                    "someone else — an opponent change or one fighter under two names; left 'scheduled' for a "
+                    "person: the daily mma_stale_bout_cleanup reports it (scheduled_no_result) once it is stale, "
+                    "and one fighter under two rows is folded with merge_mma_fighters.py",
                     cfg.sport,
                     row["id"],
                     row["home_team_id"],
