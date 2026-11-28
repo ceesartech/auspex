@@ -212,6 +212,52 @@ def send_telegram_digest(alerts: List[Alert], *, header: Optional[str] = None) -
     return sent
 
 
+# ── Plain-text ops page (one message, no markup) ────────────────────
+
+PLAIN_SENT = "sent"
+PLAIN_DISABLED = "disabled"
+PLAIN_FAILED = "failed"
+_TRUNCATED_MARK = "\n… (truncated)"
+
+
+def send_plain_text(text: str) -> str:
+    """Send ONE plain-text message: an ops page (scripts/mma_stale_bout_cleanup.py
+    sends one on every non-zero exit), not a digest. No parse_mode, so nothing
+    in the text is markup and nothing needs escaping; a text that would reach
+    _SAFE_CHUNK_SIZE is cut and marked, never chunked (the caller puts what
+    matters first).
+
+    Same env gates as send_telegram_digest, but never silent about them:
+      * ENABLE_TELEGRAM_NOTIFICATIONS != 'true', or no TELEGRAM_BOT_TOKEN /
+        TELEGRAM_CHAT_ID -> PLAIN_DISABLED, logged at WARNING;
+      * the POST failed -> PLAIN_FAILED, logged at ERROR (with the bot token
+        scrubbed: requests puts the URL, token included, in its messages);
+      * else PLAIN_SENT.
+    Never raises on a failed send: a page must not change its caller's exit
+    code."""
+    if os.environ.get("ENABLE_TELEGRAM_NOTIFICATIONS", "false").lower() != "true":
+        logger.warning("Telegram is disabled (ENABLE_TELEGRAM_NOTIFICATIONS is not 'true') — page not sent")
+        return PLAIN_DISABLED
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        logger.warning("Telegram is not configured (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID) — page not sent")
+        return PLAIN_DISABLED
+    if len(text) >= _SAFE_CHUNK_SIZE:
+        text = text[: _SAFE_CHUNK_SIZE - 1 - len(_TRUNCATED_MARK)] + _TRUNCATED_MARK
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+            timeout=10,
+        )
+        r.raise_for_status()
+    except requests.RequestException as e:
+        logger.error("Telegram page failed to send: %s: %s", type(e).__name__, str(e).replace(token, "<token>"))
+        return PLAIN_FAILED
+    return PLAIN_SENT
+
+
 # ── Shared-queue digest path (the soccer+NHL combined message) ──────
 
 
