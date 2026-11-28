@@ -728,6 +728,7 @@ NO_REFUSALS = {
     "status_refused": 0,
     "no_winner_refused": 0,
     "no_winner_unconfirmed": 0,
+    "results_refused": 0,
     "team_namesakes": 0,
     "team_conflicts": 0,
 }
@@ -874,10 +875,11 @@ class TestExitCode:
     def test_an_espn_team_id_conflict_exits_3(self, monkeypatch, identity_stats):
         assert self._main(monkeypatch, refuse="team_conflicts") == 3
 
-    def test_the_counters_are_the_eight_the_merged_branches_count(self):
+    def test_the_counters_are_the_nine_the_merged_branches_count(self):
         # Fixture identity and the results path (forks, same team, score, status), the MMA no-winner results
-        # (refused, unconfirmed) plus team identity.
+        # (refused, unconfirmed), a fight-card result refused on a row cancelled on purpose, plus team identity.
         assert set(fu.IDENTITY_STATS) == set(NO_REFUSALS)
+        assert len(NO_REFUSALS) == 9
 
     def test_the_pipeline_dag_comment_names_every_counter(self):
         # The DAG explains why fetch_upcoming_* exit 3; a counter it does not name is a page nobody can read.
@@ -900,6 +902,7 @@ class TestExitCode:
             "status_refused": "1 status change(s)",
             "no_winner_refused": "1 no-winner result(s) ESPN's two APIs disagree on",
             "no_winner_unconfirmed": "1 no-winner bout(s) ESPN's core API has not confirmed",
+            "results_refused": "1 fight-card result(s) ESPN reports final for a row cancelled on purpose",
             "team_namesakes": "1 club(s) were inserted",
             "team_conflicts": "1 ESPN team id conflict(s)",
         }[key]

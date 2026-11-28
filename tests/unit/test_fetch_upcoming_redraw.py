@@ -1,10 +1,11 @@
 """fetch_upcoming's re-draw fix without a database: what a re-draw release
-is, where the re-open sits, and which sports it is for.
+is, where the re-open sits, which sports it is for, and what a refused result
+counts.
 
 A re-drawn MMA slot ESPN lists again is re-opened inside _reconcile_match_row,
 after the resolved row was put at the parse's slot and only then; a finished
-card stamps the releases it does not list. Both are for fight-card sports
-(SportConfig.card_events: MMA)
+card stamps the releases it does not list; a result refused on a cancelled row
+is counted. All three are for fight-card sports (SportConfig.card_events: MMA)
 — for every other sport the new code issues no statement at all, and tennis
 keeps a re-drawn slot final. The statements themselves run against a real
 Postgres in test_fetch_upcoming_redraw_pg.py; the SQL the other sports execute
@@ -286,3 +287,59 @@ class TestReopenInsideReconcile:
         assert fu._reopen_redrawn_release(Vanished([release], sport="mma"), MMA, "release", "401") is False
         assert any(r.levelname == "ERROR" and "matched nothing" in r.getMessage() for r in caplog.records)
         assert fu._reopen_redrawn_release(Cursor([], sport="mma"), MMA, "gone", "401") is False
+
+
+# ── a refused result ──────────────────────────────────────────────────
+
+
+class TestRefusedResult:
+    def test_a_fight_card_counts_it_and_logs_the_row_at_error(self, identity_stats, caplog):
+        cur = Cursor([_row("retired", KICKOFF, status="cancelled", metadata={"orphan_of": "the-twin"})], sport="mma")
+        with caplog.at_level(logging.WARNING), _ident._RecordingPath(finished_returns=0) as rec:
+            assert fu._record_result(cur, MMA, "league", _bout(), {"season_type": "regular"}) is False
+        assert rec.inserts == ["finished"]
+        assert identity_stats == {**_ident.NO_REFUSALS, "results_refused": 1}
+        assert fu.identity_exit_code(MMA) == fu.IDENTITY_EXIT_CODE
+        assert not any("external_ids" in s for s, _ in cur.updates)  # nothing stamped onto the cancelled row
+        refusal = [r for r in caplog.records if r.getMessage().startswith("Refusing the mma result for Home FC")]
+        assert [r.levelname for r in refusal] == ["ERROR"]
+        assert "ESPN reports the bout final 1-0" in refusal[0].getMessage()
+        assert not any("the existing row is 'cancelled' but ESPN reports" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("sport", NOT_CARD_SPORTS)
+    def test_every_other_sport_keeps_the_warning_and_counts_nothing(self, identity_stats, caplog, sport):
+        cfg = fu.SPORT_CONFIGS[sport]
+        cur = Cursor([_row("abandoned", KICKOFF, status="cancelled")], sport=sport)
+        comp = _bout() if cfg.is_individual else _ident._comp(state="post")
+        with caplog.at_level(logging.WARNING), _ident._RecordingPath(finished_returns=0) as rec:
+            assert fu._record_result(cur, cfg, "league", comp, {"season_type": "regular"}) is False
+        assert rec.inserts == ["finished"]
+        assert identity_stats == _ident.NO_REFUSALS and fu.identity_exit_code(cfg) == 0
+        left = [
+            r for r in caplog.records if "the existing row is 'cancelled' but ESPN reports a final" in r.getMessage()
+        ]
+        assert [r.levelname for r in left] == ["WARNING"]
+        assert not any(r.getMessage().startswith("Refusing the") for r in caplog.records)
+
+    def test_the_reason_names_what_made_the_cancel_final(self, caplog):
+        class Row:
+            def __init__(self, metadata):
+                self.metadata = metadata
+
+            def execute(self, *args, **kwargs):
+                pass
+
+            def fetchone(self):
+                return {"id": "row-1", "metadata": self.metadata}
+
+        cases = [
+            ({"orphan_of": "twin-9"}, "a duplicate retired by label (metadata.orphan_of twin-9)"),
+            ({"redrawn_espn_id": "401"}, "a re-drawn slot of ESPN 401 that was not re-opened"),
+            ({}, "cancelled by hand"),
+        ]
+        for metadata, why in cases:
+            caplog.clear()
+            fu._count_refused_result(Row(metadata), MMA, "the mma result", HOME, AWAY, KICKOFF, "1-0", "FINAL")
+            said = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+            assert len(said) == 1 and "row row-1 at that slot" in said[0] and why in said[0]
+        assert fu.IDENTITY_STATS["results_refused"] == len(cases)

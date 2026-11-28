@@ -23,7 +23,8 @@ refused with a WARNING: a fought bout sat cancelled for 21 days.
   * a finished card stamps the releases it does not list, once, with the
     release's marker kept; not a future-dated one, not one the card lists, not
     from a card with an unparseable competition or an unresolved side (which
-    cancels nothing either).
+    cancels nothing either);
+  * a result refused on a cancelled row is counted for MMA (exit 3).
 
 Skipped where no Postgres server binaries are on PATH (initdb, pg_ctl).
 """
@@ -38,7 +39,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -977,3 +978,114 @@ class TestStamp:
             "status": "void",
             "actual_result": gcm.CANCELLED_VOID_RESULT,
         }
+
+
+# ── a refused result is loud ──────────────────────────────────────────
+
+
+class TestRefusedResult:
+    @pytest.mark.parametrize("metadata", TestReopen.NOT_A_RELEASE)
+    def test_a_final_for_a_row_cancelled_on_purpose_is_counted_and_the_run_exits_3(self, cur, caplog, metadata):
+        league = _league(cur)
+        row = _row(cur, league, _fighter(cur, "Al"), _fighter(cur, "Bo"), CARD, None, "cancelled", metadata)
+        before, version = _match(cur, row), _tuple_version(cur, row)
+        assert _results(cur, league, _comp("555", CARD, "Al", "Bo", winner="home")) == 0
+        assert _match(cur, row) == before and _tuple_version(cur, row) == version
+        assert _counted() == {"results_refused": 1}
+        assert fu.identity_exit_code(MMA) == fu.IDENTITY_EXIT_CODE == 3
+        refusal = [m for m in _errors(caplog) if m.startswith("Refusing the mma result for Al vs Bo")]
+        assert len(refusal) == 1 and f"row {row} at that slot is 'cancelled' on purpose" in refusal[0]
+        assert "ESPN reports the bout final 1-0" in refusal[0]
+        assert any(
+            "1 fight-card result(s) ESPN reports final for a row cancelled on purpose" in m for m in _errors(caplog)
+        )
+
+    def test_a_release_the_id_cannot_reach_is_refused_loudly_not_reopened(self, cur, caplog):
+        """ESPN re-used the id of a finished bout for this pairing: the id resolves that other row, which cannot be
+        released or moved, so the release at the slot is not the row this competition resolved to."""
+        league = _league(cur)
+        al, bo, cy, di = (_fighter(cur, n) for n in ("Al", "Bo", "Cy", "Di"))
+        _row(cur, league, cy, di, CARD, Y, "finished", {}, scores=(1, 0))
+        release = _row(cur, league, al, bo, CARD, None, "cancelled", REDRAWN)
+        assert _results(cur, league, _comp(Y, CARD, "Al", "Bo")) == 0
+        assert _match(cur, release)["status"] == "cancelled" and _match(cur, release)["metadata"] == REDRAWN
+        assert _counted() == {"results_refused": 1}
+        assert any(f"a re-drawn slot of ESPN {X} that was not re-opened" in m for m in _errors(caplog))
+
+    def test_every_sweep_counts_it_again(self, cur):
+        league = _league(cur)
+        _row(cur, league, _fighter(cur, "Al"), _fighter(cur, "Bo"), CARD, None, "cancelled", {})
+        for _ in range(2):
+            _results(cur, league, _comp("555", CARD, "Al", "Bo"))
+        assert _counted() == {"results_refused": 2}
+
+    def test_the_results_sweep_itself_exits_3_after_committing_the_rest(self, dsn, monkeypatch):
+        """fetch_upcoming.py --sport mma --results, end to end: ESPN stubbed at fetch_day, a real database."""
+        conn = psycopg2.connect(**dsn)
+        with conn.cursor(cursor_factory=RealDictCursor) as c:
+            league = _league(c)
+            refused = _row(c, league, _fighter(c, "Al"), _fighter(c, "Bo"), CARD, None, "cancelled", {})
+        conn.commit()
+        card = _card(EVENT, _comp("555", CARD, "Al", "Bo"), _comp("666", CARD, "Cy", "Di", winner="away"))
+        today = date.today()
+        monkeypatch.setattr(fu, "fetch_day", lambda cfg, slug, day: [card] if day == today else [])
+        url = f"postgresql://{dsn['user']}@/{dsn['dbname']}?host={dsn['host']}"
+        try:
+            assert fu.main(["--sport", "mma", "--results", "--days-back", "1", "--database-url", url]) == 3
+            with conn.cursor(cursor_factory=RealDictCursor) as c:
+                assert _match(c, refused)["status"] == "cancelled"
+                written = _match(c, _id_of(c, "Cy", "Di"))  # the rest of the sweep is committed
+                assert (written["status"], written["away_score"]) == ("finished", 1)
+        finally:
+            conn.close()
+        assert _counted() == {"results_refused": 1}
+
+    def test_the_backfill_reports_it_as_identity_refused(self, dsn, tmp_path):
+        conn = psycopg2.connect(**dsn)
+        with conn.cursor(cursor_factory=RealDictCursor) as c:
+            league = _league(c)
+            _row(c, league, _fighter(c, "Al"), _fighter(c, "Bo"), CARD, None, "cancelled", {})
+        conn.commit()
+        try:
+            result = bf.run(
+                conn,
+                "mma",
+                [CARD.date()],
+                events_by_slug={"ufc": [_card(EVENT, _comp("555", CARD, "Al", "Bo"))]},
+                out_csv=tmp_path / "refused.csv",
+                archive=tmp_path / "refused.jsonl.gz",
+            )
+        finally:
+            conn.close()
+        assert result["plan"]["identity_refused"] == 1 and result["plan"]["results"] == 0
+        assert {k: result["plan"][k] for k in bf.WRITE_KEYS} == dict.fromkeys(bf.WRITE_KEYS, 0)
+
+    @pytest.mark.parametrize("sport, league_args", [("soccer", ("E0", "Premier League", "England"))])
+    def test_a_team_sports_refusal_stays_a_warning_with_no_count(self, cur, caplog, sport, league_args):
+        cfg = fu.SPORT_CONFIGS[sport]
+        league = str(fu.ensure_league(cur, cfg, *league_args))
+        ids = []
+        for name in ("Bastia", "Red Star"):
+            cur.execute(
+                "INSERT INTO teams (name, normalized_name, sport) VALUES (%s, %s, %s) RETURNING id::text AS id",
+                (name, fu.normalize_team(name), sport),
+            )
+            ids.append(cur.fetchone()["id"])
+        row = _row(cur, league, ids[0], ids[1], CARD, "747597", "cancelled", {})
+        comp = {
+            "id": "747597",
+            "date": CARD.strftime("%Y-%m-%dT%H:%MZ"),
+            "status": {"type": {"state": "post", "completed": True, "name": "STATUS_FULL_TIME", "detail": "FT"}},
+            "competitors": [
+                {"homeAway": "home", "team": {"displayName": "Bastia"}, "score": "0"},
+                {"homeAway": "away", "team": {"displayName": "Red Star"}, "score": "0"},
+            ],
+        }
+        with caplog.at_level(logging.WARNING):
+            assert fu.record_results(cur, cfg, league, [{"id": "e", "competitions": [comp]}], "eng.1") == 0
+        assert _match(cur, row)["status"] == "cancelled"
+        assert _counted() == {} and fu.identity_exit_code(cfg) == 0
+        left = [
+            r for r in caplog.records if "the existing row is 'cancelled' but ESPN reports a final" in r.getMessage()
+        ]
+        assert [r.levelname for r in left] == ["WARNING"]

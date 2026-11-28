@@ -17,9 +17,10 @@ Usage:
 Exit status: 0 ok; 1 every ESPN request failed (results mode, an outage);
 2 no database URL; 3 the sweep refused at least one competition because
 writing it would corrupt a fixture (its identity, its score, or its
-status), inserted a club as its own row because another ESPN team holds its
-name, or met an ESPN team id conflict (see IDENTITY_STATS). Everything else
-in the sweep is committed before the script exits 3.
+status), left a UFC result unwritten because the row at its slot is
+cancelled on purpose, inserted a club as its own row because another ESPN
+team holds its name, or met an ESPN team id conflict (see IDENTITY_STATS).
+Everything else in the sweep is committed before the script exits 3.
 
 ESPN's STATUS_POSTPONED / STATUS_CANCELED / STATUS_ABANDONED are recorded on
 the EXISTING row ('postponed' / 'cancelled'), never inserted, from either
@@ -987,9 +988,10 @@ def insert_finished_match(
     scoreboard (ESPN_CANCELLED_SQL) is not final: an abandoned match ESPN
     later reports as final (resumed, awarded) gets its result. Returns 1 when
     a row was written and 0 when the existing row is a final 'cancelled' (the
-    DO UPDATE's WHERE is false, so no row comes back). A re-drawn MMA slot
-    ESPN reports as fought does not get here 'cancelled': _reconcile_match_row
-    re-opened it first."""
+    DO UPDATE's WHERE is false, so no row comes back). The caller reports
+    that 0: a WARNING, and for a fight card an ERROR that is counted
+    (_record_result). A re-drawn MMA slot ESPN reports as fought does not get
+    here 'cancelled': _reconcile_match_row re-opened it first."""
     ht_home, ht_away = halftime if halftime is not None else (None, None)
     cur.execute(
         INSERT_FINISHED_MATCH_SQL,
@@ -1131,6 +1133,15 @@ LARGE_SHIFT_HOURS = 24
 #                   result, a winning method, or a name this code does not
 #                   map): not written, and without this count the bout would
 #                   leave the 3-day window still 'scheduled';
+#   results_refused fight-card (MMA) results not written: ESPN reports the bout
+#                   final, but the row at its slot is 'cancelled' on purpose (a
+#                   duplicate retired by label, an operator's cancel, a
+#                   re-drawn slot that could not be re-opened) and stays as it
+#                   is (see _record_result). Until 2026-11 that was a WARNING
+#                   nothing counted: Bashi v Calderon, UFC 2026-11-07, was
+#                   fought and sat 'cancelled' for 21 days. Other sports keep
+#                   the WARNING (Bastia v Red Star: an awarded match ESPN
+#                   still shows at full time);
 #   team_namesakes  a club whose name another ESPN team holds was inserted as
 #                   its own row (see ensure_team) — written, but a person must
 #                   confirm it is not a mis-stamped id; once only, since later
@@ -1151,6 +1162,7 @@ IDENTITY_STATS = {
     "status_refused": 0,
     "no_winner_refused": 0,
     "no_winner_unconfirmed": 0,
+    "results_refused": 0,
     "team_namesakes": 0,
     "team_conflicts": 0,
 }
@@ -2795,6 +2807,43 @@ def _record_status_change(cur, cfg: SportConfig, league_id: str, parts: tuple, t
     return True
 
 
+def _count_refused_result(
+    cur, cfg: SportConfig, what: str, home_id, away_id, match_dt, final: str, detail: str
+) -> None:
+    """A fight-card result insert_finished_match did not write: the row at
+    ESPN's slot is 'cancelled' on purpose and stays as it is. Counted
+    (IDENTITY_STATS['results_refused'], exit 3) and logged at ERROR with the
+    row and why its cancel is final. Reads the row only to name it."""
+    IDENTITY_STATS["results_refused"] += 1
+    cur.execute(STATUS_ROW_BY_TRIPLE_SQL, (home_id, away_id, match_dt))
+    row = cur.fetchone()
+    meta = (row.get("metadata") if row else None) or {}
+    if meta.get("orphan_of"):
+        why = f"a duplicate retired by label (metadata.orphan_of {meta['orphan_of']}): the result belongs on that row"
+    elif "redrawn_espn_id" in meta:
+        why = (
+            f"a re-drawn slot of ESPN {meta['redrawn_espn_id']} that was not re-opened: the row this competition "
+            "resolves to could not be put at the slot (a fork, see the lines above), or something else has claimed "
+            f"the cancel since (status_source {meta.get('status_source')!r})"
+        )
+    else:
+        why = "cancelled by hand or by a tool, not by a cancel ESPN reported"
+    logger.error(
+        "Refusing the %s: row %s at that slot is 'cancelled' on purpose (%s), while ESPN reports the bout final %s "
+        "(%s). The row is left as it is and the result is NOT recorded. If the bout was fought its predictions and "
+        "recs are waiting on this result: repair the row (or its duplicate), then scripts/backfill_results.py "
+        "--sport %s --dates <the card's day> records it once the card has left the sweep's 3-day window. This run "
+        "exits %d on every sweep until then.",
+        what,
+        row["id"] if row else "?",
+        why,
+        final,
+        detail,
+        cfg.sport,
+        IDENTITY_EXIT_CODE,
+    )
+
+
 def _record_result(cur, cfg: SportConfig, league_id: str, comp: dict, event_context: dict | None = None) -> bool:
     """Record one completed competition (state == 'post'). Grading needs:
     scores + status='finished' (all sports), and for NHL additionally
@@ -2822,6 +2871,11 @@ def _record_result(cur, cfg: SportConfig, league_id: str, comp: dict, event_cont
     no_winner_detail once ESPN's core API confirms the scoreboard's reading;
     a finished row keeps the kind of result it was recorded with (the
     comment above NO_WINNER_SPORTS).
+
+    A result for a row 'cancelled' on purpose is not written
+    (insert_finished_match): a WARNING, and for a fight card (MMA) an ERROR
+    that is counted (results_refused, exit 3). A re-drawn MMA slot ESPN now
+    reports as fought is not such a row: _reconcile_match_row re-opened it.
 
     ESPN's postponed / cancelled / abandoned statuses go to
     _record_status_change instead (the existing row only)."""
@@ -2964,6 +3018,11 @@ def _record_result(cur, cfg: SportConfig, league_id: str, comp: dict, event_cont
         )
     )
     if not written:
+        final = f"{home_score}-{away_score}" if no_winner is None else f"with no winner ({no_winner.kind})"
+        if cfg.card_events:
+            # A fight card: the refusal is counted (exit 3), not just logged.
+            _count_refused_result(cur, cfg, what, home_id, away_id, match_dt, final, result_meta["result_detail"])
+            return False
         # insert_finished_match leaves a 'cancelled' row alone when that
         # status was recorded on purpose (an abandoned or awarded match an
         # operator cancelled; a cancel ESPN itself reported is finished
@@ -2978,7 +3037,7 @@ def _record_result(cur, cfg: SportConfig, league_id: str, comp: dict, event_cont
             log_away,
             match_dt,
             espn_id,
-            f"{home_score}-{away_score}" if no_winner is None else f"with no winner ({no_winner.kind})",
+            final,
             result_meta["result_detail"],
         )
         return False
@@ -3492,15 +3551,17 @@ def identity_exit_code(cfg: SportConfig) -> int:
     forks, same_team = IDENTITY_STATS["forks_refused"], IDENTITY_STATS["same_team"]
     scores, statuses = IDENTITY_STATS["score_mismatch"], IDENTITY_STATS["status_refused"]
     nw_refused, nw_unconfirmed = IDENTITY_STATS["no_winner_refused"], IDENTITY_STATS["no_winner_unconfirmed"]
+    results = IDENTITY_STATS["results_refused"]
     namesakes, conflicts = IDENTITY_STATS["team_namesakes"], IDENTITY_STATS["team_conflicts"]
-    refused = forks + same_team + scores + statuses + nw_refused + nw_unconfirmed
+    refused = forks + same_team + scores + statuses + nw_refused + nw_unconfirmed + results
     if not (refused or namesakes or conflicts):
         return 0
     logger.error(
         "%s sweep REFUSED %d write(s): %d would have forked an ESPN-identified fixture, %d resolved both sides to "
         "one team, %d carried a header score its own scoring plays contradict, %d status change(s) named a row "
         "for another team pair, %d no-winner result(s) ESPN's two APIs disagree on or that would change a "
-        "recorded result's kind, %d no-winner bout(s) ESPN's core API has not confirmed %d hours after kickoff. "
+        "recorded result's kind, %d no-winner bout(s) ESPN's core API has not confirmed %d hours after kickoff, "
+        "%d fight-card result(s) ESPN reports final for a row cancelled on purpose. "
         "%d club(s) were inserted as their own row because another ESPN team holds their name; %d ESPN team id "
         "conflict(s). Everything else was written and committed; exiting %d so this run fails until they are "
         "repaired, ESPN corrects them, or the team mapping is checked (details in the ERROR lines above).",
@@ -3513,6 +3574,7 @@ def identity_exit_code(cfg: SportConfig) -> int:
         nw_refused,
         nw_unconfirmed,
         NO_WINNER_CONFIRM_HOURS,
+        results,
         namesakes,
         conflicts,
         IDENTITY_EXIT_CODE,
