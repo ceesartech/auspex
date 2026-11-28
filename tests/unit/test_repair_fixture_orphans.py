@@ -1055,6 +1055,30 @@ class TestMainHoldAndExpectedRows:
         assert got == {"fought": ("leave", rfo.LEFT_HELD), "never": ("delete_no_twin", "")}
         assert db.writes == []
 
+    def test_an_mma_apply_that_is_not_pinned_row_by_row_is_refused_before_it_connects(self, monkeypatch, tmp_path):
+        # The tool reads no metadata: its MMA plan deletes every stale row without a finished twin, the rows the
+        # daily mma_stale_bout_cleanup holds for a person among them (an unproven re-drawn slot was FOUGHT on
+        # 2026-11-07). A bare apply is therefore never allowed; --expect-plan pins counts, not rows.
+        monkeypatch.setenv("BACKUP_LOCAL_DIR", str(tmp_path / "out"))
+        monkeypatch.setattr(rfo.psycopg2, "connect", lambda *a, **k: pytest.fail("connected on a refused request"))
+        for extra in ([], ["--expect-plan", "delete_no_twin=2"], ["--hold-list", "/nonexistent.csv"]):
+            with pytest.raises(rfo.UnsafeRequest, match="--sport mma --apply needs --expect-rows"):
+                rfo.main(["--sport", "mma", "--database-url", "x", "--apply", *extra])
+        assert not (tmp_path / "out").exists()
+
+    def test_the_guard_is_for_an_mma_apply_only(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("BACKUP_LOCAL_DIR", str(tmp_path / "out"))
+        # an MMA dry run needs no list (the wrapper's pre-checks, and the plan a person reviews) ...
+        assert self._run(monkeypatch, tmp_path, self._db()) == 0
+        # ... and the other sports' applies are as they were: the argument check lets them through
+        for sport in ("tennis", "soccer"):
+            args = rfo.parse_args(["--sport", sport, "--database-url", "x", "--apply"])
+            assert args.apply and args.expect_rows is None
+        # an MMA apply WITH the reviewed rows passes the check (the wrapper's own command line)
+        reviewed = _write_rows(tmp_path / "rows.csv", "match_id,action,twin_id", ["never,delete_no_twin,"])
+        args = rfo.parse_args(["--sport", "mma", "--database-url", "x", "--apply", "--expect-rows", str(reviewed)])
+        assert args.apply and args.expect_rows == reviewed
+
     def test_an_apply_whose_rows_are_not_the_reviewed_ones_refuses_before_anything(self, monkeypatch, tmp_path):
         # without the hold list the fought row would be deleted: not a reviewed write
         _, reviewed = self._lists(tmp_path, ["never,delete_no_twin,"])
