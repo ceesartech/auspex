@@ -41,7 +41,17 @@ difference is classified into the PLAN line:
   cancelled        'scheduled' -> 'cancelled' (dropped from a card, re-drawn)
   stamped          a finished row whose ESPN id / metadata only changed
   rescored         a finished row whose score changed (never expected)
-  other            any other row change (never expected)
+  other            any other row change. Two are expected on a card with a
+                   re-drawn slot (fetch_upcoming.REDRAW_RELEASE_SQL), both on
+                   a row that was 'cancelled' before the run: a re-drawn row
+                   ESPN reports as fought is re-opened and finished
+                   ('cancelled' -> 'finished'; it is graded like a flipped
+                   row), and a re-drawn row the finished card does not list is
+                   stamped as dropped from the card (still 'cancelled', its
+                   metadata and ESPN id change; its recs are not this run's:
+                   the 15-min grader voids open recs on cancelled rows).
+                   Anything else under this key is never expected: read the
+                   audit CSV before pinning it.
   recs_settled     'pending' -> won / lost with a profit_loss
   recs_voided      'pending' -> void
   recs_other       any other rec change (never expected)
@@ -49,7 +59,9 @@ difference is classified into the PLAN line:
                    finished, kickoff over 24 h old (the stranded set after the run)
   fetch_failed     scoreboard days ESPN did not serve (the plan is partial)
   identity_refused writes the results path refused or team problems it met
-                   (fetch_upcoming.IDENTITY_STATS)
+                   (fetch_upcoming.IDENTITY_STATS; among them results_refused:
+                   a final ESPN reports for a row cancelled on purpose, which
+                   stays as it is)
 
 Every other sport's matches and recs are fingerprinted before and after
 (OUTSIDE_SQL): a run that changed one of them raises and rolls back, since
