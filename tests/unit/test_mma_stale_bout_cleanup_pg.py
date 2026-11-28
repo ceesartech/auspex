@@ -363,6 +363,7 @@ class World:
 def w(conn, dsn, tmp_path, monkeypatch):
     for name in ("BACKUP_S3_BUCKET", "BACKUP_S3_PREFIX", "BACKUP_S3_ENDPOINT_URL", "ENABLE_TELEGRAM_NOTIFICATIONS"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "2")  # the tool defaults it for its B2 call; keep that inside the test
     return World(conn, dsn, tmp_path)
 
 
