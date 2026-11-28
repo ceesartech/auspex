@@ -1511,7 +1511,19 @@ def _release_redrawn_slot(cur, cfg: SportConfig, espn_id, row: dict) -> bool:
 
 # The row a competition is about to be written to, read and locked until the
 # sweep commits (_reopen_redrawn_release).
-REDRAW_ROW_SQL = "SELECT status, metadata FROM matches WHERE id = %s FOR UPDATE"
+#
+# FOR NO KEY UPDATE, never FOR UPDATE. It is the lock the upsert that follows
+# takes on the row anyway (no key column changes), so the sweep's footprint on
+# an upcoming bout is what it was before this read existed, and it still
+# serialises the read with every other writer of the row: an UPDATE, a DELETE,
+# mma_stale_bout_cleanup's SELECT ... FOR UPDATE. FOR UPDATE would also
+# conflict with the FOR KEY SHARE lock every child-row insert takes on its
+# parent match (odds, odds_snapshots, predictions, features_cache), and this
+# read runs for every resolved bout of every 15-minute fixtures sweep:
+# fetch_live_odds writes a whole sport in one transaction, so the sweep would
+# wait on it, and the two meeting on two bouts in opposite order would
+# deadlock (one of them dies, its writes rolled back).
+REDRAW_ROW_SQL = "SELECT status, metadata FROM matches WHERE id = %s FOR NO KEY UPDATE"
 
 # What a re-open takes off the row: the release's marker, and whatever recorded
 # the cancel as ESPN's since (cancel_dropped_bouts' stamp, an older ESPN

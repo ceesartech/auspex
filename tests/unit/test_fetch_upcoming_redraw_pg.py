@@ -20,6 +20,9 @@ refused with a WARNING: a fought bout sat cancelled for 21 days.
     NOT when another row holds the slot the result is written to (a reversed
     fork, a time fork), nor when the cancel is someone else's (an operator's,
     a duplicate's, another status_source);
+  * the row read of the re-open locks the row against every other writer of
+    it until the sweep commits, and not against a child-row insert: the
+    fixtures sweep and the odds job do not wait on each other;
   * a finished card stamps the releases it does not list, once, with the
     release's marker kept; not a future-dated one, not one the card lists, not
     from a card with an unparseable competition or an unresolved side (which
@@ -72,6 +75,7 @@ def _load(name: str, filename: str):
 fu = _load("fetch_upcoming", "fetch_upcoming.py")
 gcm = _load("grade_completed_matches", "grade_completed_matches.py")
 bf = _load("backfill_results_redraw_pg", "backfill_results.py")  # binds the fetch_upcoming loaded above
+flo = _load("fetch_live_odds_redraw_pg", "fetch_live_odds.py")  # the odds job's own inserts, for the row-lock tests
 
 MMA = fu.SPORT_CONFIGS["mma"]
 NOW = datetime.now(timezone.utc).replace(second=0, microsecond=0)  # ESPN's dates carry minutes, not seconds
@@ -720,25 +724,6 @@ class TestReopen:
         assert not {"redrawn_espn_id", "espn_status", "status_source", "dropped_from_event"} & set(row["metadata"])
         assert _counted() == {}
 
-    def test_the_row_about_to_be_written_is_locked_until_the_sweep_commits(self, dsn):
-        sweep, other = psycopg2.connect(**dsn), psycopg2.connect(**dsn)
-        try:
-            with sweep.cursor(cursor_factory=RealDictCursor) as c:
-                row = _row(c, _league(c), _fighter(c, "Al"), _fighter(c, "Bo"), CARD)  # an ordinary scheduled row
-            sweep.commit()
-            with sweep.cursor(cursor_factory=RealDictCursor) as c, other.cursor() as o:
-                assert fu._reopen_redrawn_release(c, MMA, row, "555") is False  # read, not a release, not written
-                o.execute("SET lock_timeout = '200ms'")
-                with pytest.raises(psycopg2.errors.LockNotAvailable):
-                    o.execute("UPDATE matches SET venue = 'elsewhere' WHERE id = %s", (row,))
-                other.rollback()
-                sweep.commit()
-                o.execute("UPDATE matches SET venue = 'elsewhere' WHERE id = %s", (row,))  # free once it commits
-                assert o.rowcount == 1
-        finally:
-            sweep.close()
-            other.close()
-
     @pytest.mark.parametrize(
         "sides, when",
         [(("Bo", "Al"), CARD), (("Al", "Bo"), CARD + timedelta(hours=1))],
@@ -768,6 +753,107 @@ class TestReopen:
         assert (left["status"], left["metadata"]) == ("cancelled", REDRAWN)  # not re-opened, not stamped
         assert any(f"mma row {released}" in m and "a result missed its row" in m for m in _errors(caplog))
         assert _counted() == {}
+
+
+# ── the row lock of the re-open ───────────────────────────────────────
+
+
+class TestTheRowLock:
+    """The row a competition is about to be written to is read and locked until the sweep commits
+    (fu.REDRAW_ROW_SQL), for every resolved bout of every MMA sweep. FOR NO KEY UPDATE: every other writer of the
+    row waits, and a child-row insert (which takes FOR KEY SHARE on its parent match) does not. Under FOR UPDATE
+    the 15-minute fixtures sweep waited on the odds job's transaction and deadlocked with it."""
+
+    UPCOMING = NOW + timedelta(days=5)
+    BOUTS = (_pre("901", UPCOMING, "Al", "Bo"), _pre("902", UPCOMING, "Cy", "Di"))
+
+    OTHER_WRITERS = [
+        pytest.param("UPDATE matches SET venue = 'elsewhere' WHERE id = %s", id="an UPDATE"),
+        pytest.param("DELETE FROM matches WHERE id = %s", id="a DELETE"),
+        pytest.param("SELECT 1 FROM matches WHERE id = %s FOR UPDATE", id="the daily clean-up's FOR UPDATE"),
+        pytest.param("SELECT 1 FROM matches WHERE id = %s FOR SHARE", id="a FOR SHARE read"),
+    ]
+
+    @pytest.mark.parametrize("statement", OTHER_WRITERS)
+    def test_another_writer_of_the_row_waits_until_the_sweep_commits(self, dsn, statement):
+        sweep, other = psycopg2.connect(**dsn), psycopg2.connect(**dsn)
+        try:
+            with sweep.cursor(cursor_factory=RealDictCursor) as c:
+                row = _row(c, _league(c), _fighter(c, "Al"), _fighter(c, "Bo"), CARD)  # an ordinary scheduled row
+            sweep.commit()
+            with sweep.cursor(cursor_factory=RealDictCursor) as c, other.cursor() as o:
+                assert fu._reopen_redrawn_release(c, MMA, row, "555") is False  # read, not a release, not written
+                o.execute("SET lock_timeout = '200ms'")
+                with pytest.raises(psycopg2.errors.LockNotAvailable):
+                    o.execute(statement, (row,))
+                other.rollback()
+                sweep.commit()
+                o.execute(statement, (row,))  # free once it commits
+                assert o.rowcount == 1
+        finally:
+            sweep.close()
+            other.close()
+
+    def _two_upcoming_bouts(self, dsn):
+        conn = psycopg2.connect(**dsn)
+        with conn.cursor(cursor_factory=RealDictCursor) as c:
+            league = _league(c)
+            assert _list(c, league, *self.BOUTS) == 2
+            bouts = _id_of(c, "Al", "Bo"), _id_of(c, "Cy", "Di")
+        conn.commit()
+        conn.close()
+        return league, bouts
+
+    def test_the_fixtures_sweep_and_the_odds_job_do_not_wait_on_each_other(self, dsn):
+        """fetch_live_odds writes a whole sport in one transaction, and each of its inserts holds FOR KEY SHARE on
+        the bout's row until that transaction commits. The meeting that ended in 'deadlock detected' under FOR
+        UPDATE, one step at a time: the odds job has written bout 2; the fixtures sweep goes over bout 1, then
+        bout 2; the odds job goes on to bout 1; both commit. lock_timeout turns any wait into a failure."""
+        league, (bout_1, bout_2) = self._two_upcoming_bouts(dsn)
+        sweep, odds = psycopg2.connect(**dsn), psycopg2.connect(**dsn)
+        try:
+            with sweep.cursor(cursor_factory=RealDictCursor) as c, odds.cursor(cursor_factory=RealDictCursor) as o:
+                c.execute("SET lock_timeout = '500ms'")
+                o.execute("SET lock_timeout = '500ms'")
+                assert flo.insert_snapshot_row(o, bout_2, "book", "moneyline", "home", 1.9, None) is True
+                assert _list(c, league, *self.BOUTS) == 2  # the sweep does not wait for the odds job's bout 2 ...
+                assert (
+                    flo.insert_snapshot_row(o, bout_1, "book", "moneyline", "home", 2.1, None) is True
+                )  # ... nor it for us
+                assert flo.insert_odds_row(o, bout_1, "book", "moneyline", "home", 2.1, None) == flo.ODDS_INSERTED
+                odds.commit()
+                sweep.commit()
+                c.execute("SELECT match_id::text AS match_id FROM odds_snapshots")
+                assert sorted(r["match_id"] for r in c.fetchall()) == sorted([bout_1, bout_2])
+                assert [_match(c, bout)["status"] for bout in (bout_1, bout_2)] == ["scheduled", "scheduled"]
+        finally:
+            sweep.close()
+            odds.close()
+
+    def test_a_reopen_does_not_wait_on_the_odds_job_either(self, dsn):
+        """The same for the row the lock is there for: a re-draw release ESPN lists again, with a price the odds
+        job is still writing. The re-open goes through; the odds job's row stays on the bout."""
+        conn = psycopg2.connect(**dsn)
+        with conn.cursor(cursor_factory=RealDictCursor) as c:
+            league = _league(c)
+            released, _ = _release_by_the_sweep(c, league, when=self.UPCOMING)
+        conn.commit()
+        conn.close()
+        sweep, odds = psycopg2.connect(**dsn), psycopg2.connect(**dsn)
+        try:
+            with sweep.cursor(cursor_factory=RealDictCursor) as c, odds.cursor(cursor_factory=RealDictCursor) as o:
+                c.execute("SET lock_timeout = '500ms'")
+                assert flo.insert_snapshot_row(o, released, "book", "moneyline", "home", 1.9, None) is True
+                assert _list(c, league, _pre(X, self.UPCOMING, "Al", "Bo")) == 1
+                sweep.commit()
+                odds.commit()
+                row = _match(c, released)
+                assert (row["status"], row["external_ids"]) == ("scheduled", {"espn": X})
+                c.execute("SELECT count(*) AS n FROM odds_snapshots WHERE match_id = %s", (released,))
+                assert c.fetchone()["n"] == 1
+        finally:
+            sweep.close()
+            odds.close()
 
 
 # ── a finished card proves a release never fought ─────────────────────
