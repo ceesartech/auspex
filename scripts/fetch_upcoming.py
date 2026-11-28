@@ -29,6 +29,10 @@ ESPN itself reported stays correctable (espn_cancelled); one recorded on
 purpose (an operator, a duplicate, a re-drawn slot) is final. ESPN reports no
 status at all for a bout it drops from a fight card, so results mode cancels
 the stale rows a finished card no longer lists (cancel_dropped_bouts, MMA).
+A re-drawn MMA slot is the one purposeful cancel that is not for good: ESPN
+listing that pairing again at its slot re-opens the row, and a finished card
+that does not list it stamps the row as dropped from the card (the comment
+above REDRAW_RELEASE_SQL). Tennis keeps a re-drawn slot final.
 A UFC bout that ended with no winner (a draw or a no contest) is recorded
 finished with NULL scores and metadata.no_winner once ESPN's core API confirms
 it, and a finished row keeps the kind of result it was recorded with (the
@@ -807,7 +811,9 @@ def insert_scheduled_match(
     (an operator's, repair_fixture_orphans' orphan_of, a re-drawn slot's): the
     results path's rule (INSERT_FINISHED_MATCH_SQL), so the two paths never
     disagree about a cancel. Only ESPN's own cancel (ESPN_CANCELLED_SQL) and
-    any other status go back to 'scheduled'."""
+    any other status go back to 'scheduled'. (A re-drawn MMA slot ESPN lists
+    again was re-opened before this runs, _reopen_redrawn_release: it arrives
+    here 'scheduled'. This statement itself never revives one.)"""
     cur.execute(
         INSERT_SCHEDULED_MATCH_SQL,
         (league_id, home_id, away_id, match_dt, venue, season if season is not None else cfg.season_func(match_dt)),
@@ -827,6 +833,12 @@ def insert_scheduled_match(
 # (cancel_dropped_bouts: espn_status DROPPED_FROM_CARD) is read off ESPN's
 # scoreboard too, and stays correctable the same way: a bout a later sweep
 # finds on the card after all gets its result.
+#
+# This predicate, and so both upserts, is the same for every sport, and a
+# re-drawn slot is final in it — also an MMA one that cancel_dropped_bouts
+# stamped DROPPED_FROM_CARD (its redrawn_espn_id stays). What changes for a
+# re-drawn MMA slot happens BEFORE the upsert, on the row itself: the comment
+# above REDRAW_RELEASE_SQL.
 DROPPED_FROM_CARD = "DROPPED_FROM_CARD"
 ESPN_CANCEL_STATUSES = ("STATUS_CANCELED", "STATUS_CANCELLED", "STATUS_ABANDONED", DROPPED_FROM_CARD)
 ESPN_CANCELLED_SQL = (
@@ -869,6 +881,48 @@ def espn_cancelled(status: str | None, metadata: dict | None) -> bool:
         and meta.get("espn_status") in ESPN_CANCEL_STATUSES
         and not meta.get("orphan_of")
         and not meta.get("redrawn_espn_id")
+    )
+
+
+# A RE-DRAW RELEASE: a row _release_redrawn_slot cancelled (it is the only
+# writer of metadata.redrawn_espn_id) that nothing else has claimed since: not
+# a duplicate (orphan_of), and no status on it but one read off ESPN's
+# scoreboard. Both upserts treat it as final (ESPN_CANCELLED_SQL is false for
+# it), which is right while ESPN keeps the other pairing in the slot — and was
+# a trap when ESPN drew the slot BACK. UFC 2026-11-07: ESPN swapped Austin
+# Bashi's opponent under competition 401928114, then listed the original
+# pairing again and the new one (Bashi v Calderon) under 401933235; both rows
+# stayed 'cancelled', the fixtures path stamped the new id onto a cancelled
+# row, and on fight night the result was refused with a WARNING. The bout was
+# fought and sat 'cancelled' for 21 days.
+#
+# For a fight-card sport (cfg.card_events: MMA) a re-draw is therefore not for
+# good:
+#   * a release ESPN lists again at its slot is RE-OPENED before the upsert
+#     (_reopen_redrawn_release, from _reconcile_match_row);
+#   * a release a finished card does not list is PROVEN never fought: it gets
+#     the DROPPED_FROM_CARD stamp a dropped 'scheduled' row gets
+#     (cancel_dropped_bouts). The marker stays, so the upserts still never
+#     revive it; only a re-open does.
+# Tennis keeps today's behaviour, on purpose: its event is a tournament that
+# never proves a match absent, its re-draws are routine (a withdrawal, a
+# lucky loser) and it has had no review of what a re-open does to its rows.
+REDRAW_RELEASE_SQL = (
+    "({t}.status = 'cancelled'"
+    " AND {t}.metadata ? 'redrawn_espn_id'"
+    " AND NOT {t}.metadata ? 'orphan_of'"
+    " AND ({t}.metadata->>'status_source' IS NULL OR {t}.metadata->>'status_source' = 'espn_scoreboard'))"
+)
+
+
+def redraw_release(status: str | None, metadata: dict | None) -> bool:
+    """True for a re-draw release (REDRAW_RELEASE_SQL, in Python)."""
+    meta = metadata or {}
+    return (
+        status == "cancelled"
+        and "redrawn_espn_id" in meta
+        and "orphan_of" not in meta
+        and meta.get("status_source") in (None, "espn_scoreboard")
     )
 
 
@@ -933,7 +987,9 @@ def insert_finished_match(
     scoreboard (ESPN_CANCELLED_SQL) is not final: an abandoned match ESPN
     later reports as final (resumed, awarded) gets its result. Returns 1 when
     a row was written and 0 when the existing row is a final 'cancelled' (the
-    DO UPDATE's WHERE is false, so no row comes back)."""
+    DO UPDATE's WHERE is false, so no row comes back). A re-drawn MMA slot
+    ESPN reports as fought does not get here 'cancelled': _reconcile_match_row
+    re-opened it first."""
     ht_home, ht_away = halftime if halftime is not None else (None, None)
     cur.execute(
         INSERT_FINISHED_MATCH_SQL,
@@ -1283,7 +1339,8 @@ def _resolve_match_id(
     still 'scheduled' (or cancelled by ESPN's own status, espn_cancelled)
     and shares not even the same two players, the slot was re-drawn: the
     stale row is released (id removed, status 'cancelled', the re-draw
-    recorded in metadata) and resolution continues by pair. A
+    recorded in metadata) and resolution continues by pair. (For a fight
+    card the release is not for good: REDRAW_RELEASE_SQL.) A
     swapped pair (same two players) is NOT a re-draw: both handlers first
     turn the parse into the row's order (_listed_reversed), and only a pair
     still reversed here (a fork already holds the parse's slot) meets the
@@ -1395,7 +1452,12 @@ def _is_redrawn_slot(row: dict, home_id, away_id) -> bool:
 
 def _release_redrawn_slot(cur, cfg: SportConfig, espn_id, row: dict) -> bool:
     """Detach an ESPN id from a scheduled row whose draw slot ESPN re-filled
-    with another player, and cancel that pairing (it will never be played).
+    with another player, and cancel that pairing: ESPN no longer lists it.
+    In tennis that is final. In a fight-card sport ESPN has drawn a slot
+    back, so there the row is re-opened if a later sweep lists the pairing
+    again at its slot (_reopen_redrawn_release) and stamped as dropped once
+    a finished card does not list it (cancel_dropped_bouts); the comment
+    above REDRAW_RELEASE_SQL has the incident.
     A row ESPN's own status cancelled (espn_cancelled) is released the same
     way. Finished/live rows, and rows cancelled on purpose, are never
     touched. Returns True when released, so the caller resolves the new
@@ -1431,6 +1493,82 @@ def _release_redrawn_slot(cur, cfg: SportConfig, espn_id, row: dict) -> bool:
         cfg.sport,
         espn_id,
         row["id"],
+    )
+    return True
+
+
+# The row a competition is about to be written to, read and locked until the
+# sweep commits (_reopen_redrawn_release).
+REDRAW_ROW_SQL = "SELECT status, metadata FROM matches WHERE id = %s FOR UPDATE"
+
+# What a re-open takes off the row: the release's marker, and whatever recorded
+# the cancel as ESPN's since (cancel_dropped_bouts' stamp, an older ESPN
+# status). The marker's value moves to REOPENED_KEY: the row's history stays
+# readable, and nothing reads that key as a cancel.
+REOPEN_CLEARS = ("redrawn_espn_id", "espn_status", "status_source", "dropped_from_event", "cancelled_espn_id")
+REOPENED_KEY = "reopened_redrawn_espn_id"
+
+# Guarded on the release predicate itself, so only a row that is still a
+# re-draw release is ever re-opened.
+REOPEN_REDRAW_SQL = (
+    """
+    UPDATE matches
+       SET status = 'scheduled',
+           metadata = (metadata - ARRAY["""
+    + ", ".join(f"'{key}'" for key in REOPEN_CLEARS)
+    + """])
+                      || jsonb_build_object('"""
+    + REOPENED_KEY
+    + """', metadata->'redrawn_espn_id'),
+           updated_at = NOW()
+     WHERE id = %s
+       AND """
+    + REDRAW_RELEASE_SQL.format(t="matches")
+    + """
+    RETURNING id
+    """
+)
+
+
+def _reopen_redrawn_release(cur, cfg: SportConfig, match_id, espn_id) -> bool:
+    """Re-open the re-draw release (see REDRAW_RELEASE_SQL) ESPN lists again
+    at its slot. Fight-card sports only (cfg.card_events); for every other
+    sport this returns before issuing a statement.
+
+    Called by _reconcile_match_row for the row the upsert that follows will
+    write: resolved, and sitting at this parse's ordered (home, away,
+    match_dt). The row goes back to 'scheduled' with the release's marker
+    moved to REOPENED_KEY and every ESPN-cancel key removed, so the fixtures
+    upsert keeps it scheduled and the results upsert records its result (the
+    outcome trigger then grades its predictions: OLD.status is not
+    'finished'). A cancel recorded on purpose by anyone else — an operator, a
+    duplicate's orphan_of, a status_source that is not ESPN's scoreboard —
+    is not a release and is left alone. Returns True when the row was
+    re-opened."""
+    if not cfg.card_events:
+        return False
+    cur.execute(REDRAW_ROW_SQL, (match_id,))
+    row = cur.fetchone()
+    if row is None or not redraw_release(row["status"], row["metadata"]):
+        return False
+    released_from = (row["metadata"] or {}).get("redrawn_espn_id")
+    cur.execute(REOPEN_REDRAW_SQL, (match_id,))
+    if cur.fetchone() is None:
+        logger.error(
+            "%s row %s reads as a re-drawn slot ESPN lists again (competition %s), but the guarded re-open matched "
+            "nothing — left 'cancelled'; its result will be refused. Check the row's metadata.",
+            cfg.sport,
+            match_id,
+            espn_id,
+        )
+        return False
+    logger.warning(
+        "Re-opened %s row %s: it was cancelled as a re-drawn slot of ESPN competition %s, and ESPN lists that "
+        "pairing again at its slot (competition %s) — 'scheduled' again, so the write that follows lands on it",
+        cfg.sport,
+        match_id,
+        released_from,
+        espn_id,
     )
     return True
 
@@ -1615,13 +1753,24 @@ def _reconcile_match_row(cur, cfg: SportConfig, espn_id, home_id, away_id, match
     holding 57 predictions, stayed 'scheduled' for good. The caller writes
     nothing. 1v1 sports are exempt: there a different pair is a re-drawn
     slot (see _resolve_match_id), and the new pairing's own row is the right
-    place for the write."""
+    place for the write.
+
+    Fight-card sports (cfg.card_events: MMA): when the row the upsert will
+    land on is a re-draw release — ESPN re-filled its slot earlier and now
+    lists this pairing again — it is re-opened here, before the upsert
+    (_reopen_redrawn_release; why: the comment above REDRAW_RELEASE_SQL).
+    Only that row: when this returns False the resolved row is NOT the one
+    the upsert writes (a reversed or a time fork holds the slot), and nothing
+    is re-opened."""
     match_id, source = _resolve_match_id(cur, cfg, espn_id, home_id, away_id, match_dt, allow_heal=allow_heal)
     if match_id is None:
         # Nothing to reconcile: step 2 already proved the slot is empty, so
         # the upsert inserts a fresh row there and the stamp is safe.
         return True
     if _realign_match_date(cur, match_id, home_id, away_id, match_dt, healed=(source == "healed")):
+        # The resolved row now sits at this parse's ordered (home, away,
+        # match_dt): it is the row the upsert writes.
+        _reopen_redrawn_release(cur, cfg, match_id, espn_id)
         return True
     if source == "espn" and not cfg.is_individual:
         owner = _match_teams(cur, match_id)
@@ -2421,7 +2570,8 @@ _ESPN_STATUS_RECORDED_AS = {
 # stands). A 'cancelled' row is replaced only when ESPN's own status put it
 # there (espn_cancelled: a cancel ESPN turns into a postponement); one set on
 # purpose — by an operator (an awarded match), by repair_fixture_orphans or by
-# _release_redrawn_slot — stays final.
+# _release_redrawn_slot — stays final here (a status never re-opens a re-drawn
+# MMA slot; ESPN listing the pairing again does, _reopen_redrawn_release).
 _STATUS_REPLACES = {"postponed": ("scheduled", "live"), "cancelled": ("scheduled", "live", "postponed")}
 
 # Stamped on the first postponement only (never overwritten): the kickoff
@@ -2901,7 +3051,9 @@ def record_results(cur, cfg: SportConfig, league_id: str, events: list[dict], le
 # 2026-11-01: 8 of the 18 stale UFC rows of September/October). Once a card is
 # finished, a stale row of its window that the card does not list is
 # cancelled here; grade_completed_matches voids its open recs 72 h after
-# kickoff ('void: match cancelled').
+# kickoff ('void: match cancelled'). The same finished card proves a re-drawn
+# slot it does not list was never fought, and that row (already 'cancelled')
+# gets the same DROPPED_FROM_CARD stamp (the comment above REDRAW_RELEASE_SQL).
 #
 # CARD_WINDOW_HOURS bounds the rows a card speaks for: a UFC card's bouts sit
 # at its segment start times (prelims, main card), a few hours apart, and
@@ -2918,6 +3070,51 @@ DROPPED_CANDIDATES_SQL = """
        AND m.match_date < NOW()
      ORDER BY m.match_date, m.id
 """
+
+# The re-draw releases (REDRAW_RELEASE_SQL) of a card's window that carry no
+# proof yet: the league, window and kickoff-past predicates of
+# DROPPED_CANDIDATES_SQL, for 'cancelled' rows. espn_status IS DISTINCT FROM:
+# a release with no ESPN status at all, or with an older one (a cancel or a
+# postponement ESPN reported before the slot was re-drawn), is unproven; one
+# already stamped is not read again.
+UNPROVEN_REDRAWS_SQL = (
+    """
+    SELECT m.id, m.home_team_id, m.away_team_id, m.match_date, m.metadata,
+           m.external_ids->>'espn' AS espn_id
+      FROM matches m
+     WHERE m.league_id = %s
+       AND m.match_date BETWEEN %s AND %s
+       AND m.match_date < NOW()
+       AND """
+    + REDRAW_RELEASE_SQL.format(t="m")
+    + """
+       AND m.metadata->>'espn_status' IS DISTINCT FROM '"""
+    + DROPPED_FROM_CARD
+    + """'
+     ORDER BY m.match_date, m.id
+    """
+)
+
+# The stamp: metadata only (and the ESPN id, when it is the one given, moved
+# off the row as STATUS_UPDATE_SQL moves it). The status is not written: the
+# row stays 'cancelled'. Guarded on what the candidate was read as.
+STAMP_REDRAW_SQL = (
+    """
+    UPDATE matches
+       SET metadata = metadata || %s::jsonb,
+           external_ids = CASE WHEN external_ids->>'espn' = %s
+                               THEN external_ids - 'espn' ELSE external_ids END,
+           updated_at = NOW()
+     WHERE id = %s
+       AND """
+    + REDRAW_RELEASE_SQL.format(t="matches")
+    + """
+       AND matches.metadata->>'espn_status' IS DISTINCT FROM '"""
+    + DROPPED_FROM_CARD
+    + """'
+    RETURNING id
+    """
+)
 
 
 def _finished_card(event: dict, cfg: SportConfig):
@@ -2939,11 +3136,62 @@ def _finished_card(event: dict, cfg: SportConfig):
     return event.get("id"), min(times), max(times), comps
 
 
+def _card_sides(cur, cfg: SportConfig, league_id: str, event_id, comps: list[dict]):
+    """(pairs, fighters) of a finished card: the team-id pair of every
+    competition and every team id on it, resolved as the sweep resolves them
+    (an MMA fighter by athlete id first) and never written. None, with a
+    WARNING, when the card proves nothing: a competition cannot be parsed, or
+    one did not resolve to two distinct team ids (a side with no row, a side
+    refused over an identity conflict, both sides on one row) — the pairing
+    that competition stands for would look absent from the card."""
+    pairs: set[frozenset] = set()
+    fighters: set[str] = set()
+    for comp in comps:
+        parts = _competition_parts(comp, cfg)
+        if parts is None:
+            logger.warning(
+                "%s card %s: a competition could not be parsed, so the card cannot prove a bout absent — "
+                "no dropped bout is cancelled from it and no re-drawn slot is stamped",
+                cfg.sport,
+                event_id,
+            )
+            return None
+        home_id = find_team(
+            cur, cfg, parts[2], league_id, _competitor_espn_id(parts[0], cfg.is_individual, cfg.athlete_ids)
+        )
+        away_id = find_team(
+            cur, cfg, parts[3], league_id, _competitor_espn_id(parts[1], cfg.is_individual, cfg.athlete_ids)
+        )
+        ids = {str(t) for t in (home_id, away_id) if t}
+        if len(ids) != 2:
+            if home_id and away_id:
+                side = f"{parts[2]!r} and {parts[3]!r} resolve to one row ({home_id})"
+            else:
+                side = " and ".join(repr(name) for name, tid in ((parts[2], home_id), (parts[3], away_id)) if not tid)
+                side += " resolved to no row"
+            logger.warning(
+                "%s card %s: competition %s (%s v %s) did not resolve to two rows — %s — so the card cannot prove a "
+                "bout absent: no dropped bout is cancelled from it and no re-drawn slot is stamped",
+                cfg.sport,
+                event_id,
+                parts[7] or "-",
+                parts[2],
+                parts[3],
+                side,
+            )
+            return None
+        fighters |= ids
+        pairs.add(frozenset(ids))
+    return pairs, fighters
+
+
 def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dict]) -> int:
     """Cancel the stale 'scheduled' rows a finished fight card no longer lists
-    (why: the comment above CARD_WINDOW_HOURS). Fight-card sports only
+    (why: the comment above CARD_WINDOW_HOURS), and stamp the same proof on
+    the re-draw releases it does not list. Fight-card sports only
     (cfg.card_events); results mode only, after every competition of the sweep
-    went through _record_result. Returns the count of rows cancelled.
+    went through _record_result. Returns the count of rows CANCELLED (a stamp
+    changes no status and is not counted).
 
     A row of a finished card's window (its first to its last bout, +/-
     CARD_WINDOW_HOURS, kickoff past) is left alone when the sweep lists its
@@ -2956,14 +3204,32 @@ def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dic
     someone else is NOT cancelled: an opponent change and a fighter stored
     under two names ('Zachary Reese' / 'Zach Reese') look the same, and only
     the latter was fought. It is logged and left for repair_fixture_orphans.
-    A card one of whose competitions cannot be parsed is skipped whole: it
-    cannot prove a bout absent.
+    A card that proves nothing is skipped whole, for the cancel and the stamp
+    alike (_card_sides): one of its competitions cannot be parsed, or did not
+    resolve to two distinct team ids.
 
     The cancel is _record_status_change's for a 1v1 sport: status
     'cancelled', espn_status DROPPED_FROM_CARD / status_source
     espn_scoreboard (correctable: ESPN_CANCEL_STATUSES), the ESPN id moved to
     cancelled_espn_id, the card's event id in dropped_from_event; guarded on
-    status 'scheduled'."""
+    status 'scheduled'.
+
+    A re-draw release (REDRAW_RELEASE_SQL) of the window is already
+    'cancelled', but on our own reading (a competition id changed pairing),
+    not on proof that the bout did not take place. The finished card is that
+    proof: a release it does not list — neither its ESPN id anywhere in the
+    sweep nor its pairing on the card — gets the same three keys (and its
+    ESPN id, if it still holds one, moved to cancelled_espn_id), status
+    untouched, redrawn_espn_id KEPT: the upserts still never revive it
+    (ESPN_CANCELLED_SQL), and only _reopen_redrawn_release re-opens it, should
+    a later sweep list the pairing after all. No one-fighter guard here: the
+    competition id proves the stored team-id PAIR changed, not that the
+    opponent did (one fighter under two rows looks the same), so whoever
+    deletes on this proof checks for a second spelling first
+    (scripts/mma_stale_bout_cleanup.py). A release the card DOES list is left
+    alone and logged at ERROR: it is still 'cancelled' after the sweep wrote
+    every result, so a result missed its row (a fork took it, or the sweep
+    refused it)."""
     if not cfg.card_events:
         return 0
     listed = {str(comp.get("id")) for ev in events for comp, _ in _iter_event_competitions(ev, cfg) if comp.get("id")}
@@ -2973,33 +3239,10 @@ def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dic
         if card is None:
             continue
         event_id, first, last, comps = card
-        pairs: set[frozenset] = set()
-        fighters: set[str] = set()
-        unparsed = False
-        for comp in comps:
-            parts = _competition_parts(comp, cfg)
-            if parts is None:
-                unparsed = True
-                break
-            # Resolved as the sweep resolves them (an MMA fighter by athlete id first); never written.
-            home_id = find_team(
-                cur, cfg, parts[2], league_id, _competitor_espn_id(parts[0], cfg.is_individual, cfg.athlete_ids)
-            )
-            away_id = find_team(
-                cur, cfg, parts[3], league_id, _competitor_espn_id(parts[1], cfg.is_individual, cfg.athlete_ids)
-            )
-            ids = {str(t) for t in (home_id, away_id) if t}
-            fighters |= ids
-            if len(ids) == 2:
-                pairs.add(frozenset(ids))
-        if unparsed:
-            logger.warning(
-                "%s card %s: a competition could not be parsed, so the card cannot prove a bout absent — "
-                "no dropped bout is cancelled from it",
-                cfg.sport,
-                event_id,
-            )
+        sides = _card_sides(cur, cfg, league_id, event_id, comps)
+        if sides is None:
             continue
+        pairs, fighters = sides
         window = timedelta(hours=CARD_WINDOW_HOURS)
         cur.execute(DROPPED_CANDIDATES_SQL, (league_id, first - window, last + window))
         for row in cur.fetchall() or []:
@@ -3048,7 +3291,68 @@ def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dic
                 espn_id or "-",
                 event_id,
             )
+        _stamp_unlisted_redraws(cur, cfg, league_id, event_id, first - window, last + window, listed, pairs)
     return cancelled
+
+
+def _stamp_unlisted_redraws(
+    cur, cfg: SportConfig, league_id: str, event_id, window_start, window_end, listed: set[str], pairs: set[frozenset]
+) -> int:
+    """The re-draw half of cancel_dropped_bouts (see its docstring): stamp
+    DROPPED_FROM_CARD on every unproven re-draw release of a finished card's
+    window that the card does not list. Returns the count stamped."""
+    stamped = 0
+    cur.execute(UNPROVEN_REDRAWS_SQL, (league_id, window_start, window_end))
+    for row in cur.fetchall() or []:
+        espn_id = row.get("espn_id")
+        released_from = (row.get("metadata") or {}).get("redrawn_espn_id")
+        id_listed = bool(espn_id and espn_id in listed)
+        if id_listed or frozenset({str(row["home_team_id"]), str(row["away_team_id"])}) in pairs:
+            logger.error(
+                "%s row %s (%s v %s at %s) was cancelled as a re-drawn slot of ESPN %s and is still 'cancelled', but "
+                "%s — a result missed its row: another row took it (one bout on two rows), the sweep refused it "
+                "(see the lines above), or ESPN lists the bout without a result. Not stamped as dropped. Check "
+                "finished card %s against the row.",
+                cfg.sport,
+                row["id"],
+                row["home_team_id"],
+                row["away_team_id"],
+                row["match_date"],
+                released_from,
+                f"this sweep lists its ESPN competition {espn_id}" if id_listed else "its two fighters are on the card",
+                event_id,
+            )
+            continue
+        patch = {
+            "espn_status": DROPPED_FROM_CARD,
+            "status_source": "espn_scoreboard",
+            "dropped_from_event": str(event_id),
+        }
+        if espn_id:
+            patch["cancelled_espn_id"] = espn_id
+        cur.execute(STAMP_REDRAW_SQL, (json.dumps(patch), espn_id, row["id"]))
+        if cur.fetchone() is None:
+            logger.error(
+                "%s row %s changed while stamping it as dropped from card %s — left as it is",
+                cfg.sport,
+                row["id"],
+                event_id,
+            )
+            continue
+        stamped += 1
+        logger.warning(
+            "Stamped %s row %s (%s v %s at %s, ESPN %s) as dropped from card %s: it was cancelled as a re-drawn slot "
+            "of ESPN %s and the finished card does not list it — the bout was not fought; the row stays 'cancelled'",
+            cfg.sport,
+            row["id"],
+            row["home_team_id"],
+            row["away_team_id"],
+            row["match_date"],
+            espn_id or "-",
+            event_id,
+            released_from,
+        )
+    return stamped
 
 
 def fetch_all(database_url: str, cfg: SportConfig, leagues: list[str], days: int) -> dict[str, int]:

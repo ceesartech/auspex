@@ -73,7 +73,9 @@ with DAG(
     # once), or an ESPN team id conflict (team_conflicts; that competition is
     # skipped). Either way only after committing everything else in the
     # sweep. A placeholder slot, a filled knockout slot or a re-drawn
-    # tennis/MMA slot is skipped or resolved by teams, never refused. So
+    # tennis/MMA slot is skipped or resolved by teams, never refused (an
+    # MMA slot ESPN draws back is re-opened:
+    # fetch_upcoming.REDRAW_RELEASE_SQL). So
     # every compute_features* runs ALL_DONE: one bad fixture pages (the
     # fetch task fails) but never stops a whole sport's features,
     # predictions and recommendations — the FC Juárez fork lasted 11 days.

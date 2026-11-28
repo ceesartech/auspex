@@ -19,8 +19,10 @@ text of every statement the cursor executes, in order.
 
 The recording in tests/unit/fixtures/fetch_upcoming_non_card_sql.json was taken
 on the commit before the fix (5ecd739): this file and the fixture were committed
-first, the fix after. A statement added, dropped, reordered or reworded for one
-of these sports fails here and the message shows the first difference.
+first, the fix after (only the checks that name the fix's own statements were
+added with it; the replays and the fixture are as first committed). A statement
+added, dropped, reordered or reworded for one of these sports fails here and
+the message shows the first difference.
 
 Re-record ONLY when a statement these sports run is changed on purpose (then
 say so in the commit):
@@ -451,6 +453,39 @@ def test_a_non_card_sport_executes_the_statements_recorded_before_the_redraw_fix
     assert sport in golden, f"no recording for {sport} in {GOLDEN} (see the module docstring)"
     want = [golden["statements"][i] for i in golden[sport]]
     assert statements == want, _first_difference(statements, want)
+    assert _fix_statements_in(statements) == []
+
+
+# The statements the fix added. Named here, not in the replays: the recording predates them.
+FIX_STATEMENTS = ("REDRAW_ROW_SQL", "REOPEN_REDRAW_SQL", "UNPROVEN_REDRAWS_SQL", "STAMP_REDRAW_SQL")
+
+
+def _fix_statements_in(statements: list[str]) -> list[str]:
+    return [name for name in FIX_STATEMENTS if getattr(fu, name) in statements]
+
+
+def test_the_recorder_sees_the_fix_when_a_fight_card_runs_the_tennis_listings(recorded):
+    """The control for "no non-card sport runs a statement of the fix": the tennis replay's re-draw (X lists P, then
+    Q, then P again) and a finished card, under the MMA config and through the same recording cursor, execute all
+    four — and leave the rows the other way round from tennis: the pairing ESPN listed again was fought and is
+    'finished', the one it dropped carries the dropped-from-card proof."""
+    cur, statements = recorded
+    cfg = fu.SPORT_CONFIGS["mma"]
+    assert cfg.card_events is True
+    league = fu.ensure_league(cur, cfg, *cfg.leagues["ufc"])
+
+    def card(*comps):
+        return {"id": "e1", "season": {"type": 2}, "competitions": list(comps)}
+
+    for second in ("Tsitsipas", "Hijikata", "Tsitsipas"):
+        _fixtures(cur, cfg, league, "ufc", card(_tennis("X", T, "Fritz", second)))
+    assert fu.record_results(cur, cfg, league, [card(_final("X", T, "Fritz", "Tsitsipas"))], "ufc") == 1
+    assert _fix_statements_in(statements) == list(FIX_STATEMENTS)
+    rows = {(r["home"], r["away"]): r for r in _rows(cur, "mma")}
+    assert (rows[("Fritz", "Tsitsipas")]["status"], rows[("Fritz", "Tsitsipas")]["home_score"]) == ("finished", 1)
+    dropped = rows[("Fritz", "Hijikata")]
+    assert (dropped["status"], dropped["redrawn"], dropped["espn"]) == ("cancelled", "X", None)
+    assert len(rows) == 2 and {k: v for k, v in fu.IDENTITY_STATS.items() if v} == {}
 
 
 def test_the_recording_is_wide_enough_to_mean_something():
@@ -475,3 +510,4 @@ def test_the_recording_is_wide_enough_to_mean_something():
     assert ran("tennis", fu.REVERSED_ROW_SQL)
     # No fight-card statement: cancel_dropped_bouts returns before its first read for these sports.
     assert not any(ran(sport, fu.DROPPED_CANDIDATES_SQL) for sport in REPLAYS)
+    assert _fix_statements_in(texts) == []
