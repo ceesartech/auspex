@@ -906,6 +906,24 @@ def espn_cancelled(status: str | None, metadata: dict | None) -> bool:
 #     the DROPPED_FROM_CARD stamp a dropped 'scheduled' row gets
 #     (cancel_dropped_bouts). The marker stays, so the upserts still never
 #     revive it; only a re-open does.
+#
+# KNOWN LIMIT, deferred on purpose and loud rather than silent. "At its slot"
+# is the release's own ordered pair and kickoff. A release has lost its ESPN
+# id, so _listed_reversed cannot turn a listing into the row's order, and
+# nothing heals onto a 'cancelled' row. Listed again in the OTHER fighter
+# order or at a MOVED kickoff — under a new competition id or under the same
+# one (ESPN drawing the slot back as it did on 2026-11-07, but with its
+# competitor array the other way round, which it reorders freely) — the
+# pairing therefore still forks a new row, which takes the listing and later
+# the result. The release stays 'cancelled' with its predictions ungraded and
+# is never stamped as dropped: cancel_dropped_bouts logs "a result missed its
+# row" at ERROR on every results sweep of the card, and the daily
+# mma_stale_bout_cleanup reports the row for a person (pair_row_nearby /
+# unpinned_duplicate). If ESPN flips the order back at result time, no row
+# takes the result: it is refused and counted (results_refused, exit 3). The
+# fix, when taken: resolve a lone release for the unordered pair inside the
+# card's window and write in its order.
+#
 # Tennis keeps today's behaviour, on purpose: its event is a tournament that
 # never proves a match absent, its re-draws are routine (a withdrawal, a
 # lucky loser) and it has had no review of what a re-open does to its rows.
@@ -992,8 +1010,13 @@ def insert_finished_match(
     a row was written and 0 when the existing row is a final 'cancelled' (the
     DO UPDATE's WHERE is false, so no row comes back). The caller reports
     that 0: a WARNING, and for a fight card an ERROR that is counted
-    (_record_result). A re-drawn MMA slot ESPN reports as fought does not get
-    here 'cancelled': _reconcile_match_row re-opened it first."""
+    (_record_result). A re-drawn MMA slot ESPN reports as fought at that slot
+    does not get here 'cancelled': _reconcile_match_row re-opened it first —
+    unless another row holds the competition's ESPN id and could not be put
+    at this slot (a fork in the other fighter order or at another kickoff, an
+    id ESPN re-used): the release is then not the row the competition
+    resolved to, it stays 'cancelled' and this returns 0 (the known limit in
+    the comment above REDRAW_RELEASE_SQL)."""
     ht_home, ht_away = halftime if halftime is not None else (None, None)
     cur.execute(
         INSERT_FINISHED_MATCH_SQL,
@@ -2890,7 +2913,10 @@ def _record_result(cur, cfg: SportConfig, league_id: str, comp: dict, event_cont
     A result for a row 'cancelled' on purpose is not written
     (insert_finished_match): a WARNING, and for a fight card (MMA) an ERROR
     that is counted (results_refused, exit 3). A re-drawn MMA slot ESPN now
-    reports as fought is not such a row: _reconcile_match_row re-opened it.
+    reports as fought at that slot is not such a row: _reconcile_match_row
+    re-opened it. One that a fork stands in front of still is (the fork
+    holds the competition's ESPN id, the release the slot ESPN lists): the
+    known limit in the comment above REDRAW_RELEASE_SQL.
 
     ESPN's postponed / cancelled / abandoned statuses go to
     _record_status_change instead (the existing row only)."""

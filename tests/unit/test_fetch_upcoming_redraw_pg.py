@@ -775,35 +775,71 @@ class TestReopen:
         assert _match(cur, older) == before and _tuple_version(cur, older) == version
         assert _count_matches(cur) == 2 and _counted() == {}
 
+    # The known limit (the comment above fu.REDRAW_RELEASE_SQL), under the id ESPN re-drew — the slot drawn BACK,
+    # the churn's own "X lists P again" — and under a new one.
+    RELISTED_UNDER = pytest.mark.parametrize("comp_id", [X, "555"], ids=["under the same id", "under a new id"])
+
+    def _relist_off_the_slot(self, cur, league, comp_id, sides, when):
+        """Al v Bo is a release (re-drawn for Al v Cy under X); ESPN lists Al and Bo again under `comp_id`, off the
+        release's slot. Returns (the release, the row that took the slot, the fork, what else the card lists)."""
+        released, taker = _release_by_the_sweep(cur, league)
+        # Under a new id, X's pairing stays on the card; under X itself it is the pairing ESPN has drawn out again.
+        rest = () if comp_id == X else (("Al", "Cy"),)
+        _list(cur, league, _pre(comp_id, when, *sides), *(_pre(X, CARD, *pair) for pair in rest))
+        assert _count_matches(cur) == 3  # the fork: a third row took the listing
+        cur.execute("SELECT id::text AS id FROM matches WHERE external_ids->>'espn' = %s", (comp_id,))
+        (fork,) = [r["id"] for r in cur.fetchall()]
+        assert fork not in (released, taker)
+        assert (_match(cur, released)["status"], _match(cur, released)["metadata"]) == ("cancelled", REDRAWN)
+        return released, taker, fork, rest
+
+    @RELISTED_UNDER
     @pytest.mark.parametrize(
         "sides, when",
         [(("Bo", "Al"), CARD), (("Al", "Bo"), CARD + timedelta(hours=1))],
         ids=["the other way round", "at a moved kickoff"],
     )
-    def test_known_limit_a_release_relisted_under_a_new_id_off_its_slot_still_forks_a_row(
-        self, cur, caplog, sides, when
-    ):
+    def test_known_limit_a_release_relisted_off_its_slot_still_forks_a_row(self, cur, caplog, comp_id, sides, when):
         """Deliberately deferred, and loud rather than silent: the re-open is for a release ESPN lists again AT ITS
-        SLOT (the same ordered pair and kickoff). Listed under a new id in the other fighter order, or at another
-        kickoff, nothing resolves to the release: a new row takes the listing and later the result. The finished
-        card then refuses to call the release dropped and says so at ERROR on every results sweep; the daily
-        mma_stale_bout_cleanup reports the row as an anomaly for a person. A fix must change this test."""
+        SLOT (the same ordered pair and kickoff). Listed in the other fighter order, or at another kickoff — under
+        the same competition id or a new one — nothing resolves to the release: a new row takes the listing and
+        later the result. The finished card then refuses to call the release dropped and says so at ERROR on every
+        results sweep; the daily mma_stale_bout_cleanup reports the row as an anomaly for a person. A fix must
+        change this test."""
         league = _league(cur)
-        released, _ = _release_by_the_sweep(cur, league)
-        slot_holder = _pre(X, CARD, "Al", "Cy")
-        _list(cur, league, _pre("555", when, *sides), slot_holder)
-        assert _count_matches(cur) == 3  # the fork
-        fork = _id_of(cur, *sides) if sides == ("Bo", "Al") else None
-        assert _match(cur, released)["status"] == "cancelled"
-        assert _results(cur, league, _comp("555", when, *sides), _comp(X, CARD, "Al", "Cy")) == 2
-        if fork:
-            assert _match(cur, fork)["status"] == "finished"
-        cur.execute("SELECT count(*) AS n FROM matches WHERE status = 'finished'")
-        assert cur.fetchone()["n"] == 2
+        released, taker, fork, rest = self._relist_off_the_slot(cur, league, comp_id, sides, when)
+        finals = [_comp(comp_id, when, *sides)] + [_comp(X, CARD, *pair) for pair in rest]
+        assert _results(cur, league, *finals) == len(finals)
+        assert (_match(cur, fork)["status"], _match(cur, fork)["home_score"]) == ("finished", 1)
         left = _match(cur, released)
         assert (left["status"], left["metadata"]) == ("cancelled", REDRAWN)  # not re-opened, not stamped
         assert any(f"mma row {released}" in m and "a result missed its row" in m for m in _errors(caplog))
-        assert _counted() == {}
+        if rest:  # X's pairing was fought
+            assert _match(cur, taker)["status"] == "finished"
+        else:  # X's pairing was itself re-drawn out, and the finished card does not list it: proven dropped
+            assert _match(cur, taker)["metadata"] == {**REDRAWN, **DROP_PROOF}
+        assert _count_matches(cur) == 3 and _counted() == {}
+
+    @RELISTED_UNDER
+    def test_known_limit_a_fork_and_a_final_listed_the_releases_way_round_record_no_result(self, cur, caplog, comp_id):
+        """The same fork in the other fighter order, and ESPN flips the order back for the final: the fork holds
+        the competition id but not that order, the release holds the order but is 'cancelled'. No row takes the
+        result. Loud: refused and counted (results_refused, exit 3) on every sweep until a person folds the two
+        rows. A fix must change this test."""
+        league = _league(cur)
+        released, taker, fork, rest = self._relist_off_the_slot(cur, league, comp_id, ("Bo", "Al"), CARD)
+        finals = [_comp(comp_id, CARD, "Al", "Bo", winner="home")] + [_comp(X, CARD, *pair) for pair in rest]
+        assert _results(cur, league, *finals) == len(rest)
+        assert _counted() == {"results_refused": 1} and fu.identity_exit_code(MMA) == fu.IDENTITY_EXIT_CODE
+        stuck = _match(cur, fork)
+        assert (stuck["status"], stuck["home_score"], stuck["external_ids"]) == ("scheduled", None, {"espn": comp_id})
+        left = _match(cur, released)
+        assert (left["status"], left["home_score"], left["metadata"]) == ("cancelled", None, REDRAWN)
+        refusal = [m for m in _errors(caplog) if m.startswith("Refusing the mma result for Al vs Bo")]
+        assert len(refusal) == 1 and f"row {released} at that slot" in refusal[0]
+        assert f"a re-drawn slot of ESPN {X} that was not re-opened" in refusal[0]
+        assert any(f"mma row {released}" in m and "a result missed its row" in m for m in _errors(caplog))
+        assert _count_matches(cur) == 3
 
 
 # ── the row lock of the re-open ───────────────────────────────────────
