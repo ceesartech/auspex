@@ -62,18 +62,23 @@ with DAG(
     # pair drifted (ForkRefused, forks_refused), both sides resolving to one
     # team (same_team), a soccer header score its own scoring plays
     # contradict (score_mismatch), a postponement / cancellation whose
-    # ESPN id names a row that drifted (status_refused), or an MMA bout
+    # ESPN id names a row that drifted (status_refused), an MMA bout
     # with no winner (a draw or a no contest) whose kind ESPN's two APIs
     # disagree on or that would change a recorded result's kind
-    # (no_winner_refused) — or when an MMA bout the scoreboard shows with
-    # no winner is still unconfirmed by ESPN's core API 12 hours after
-    # kickoff (no_winner_unconfirmed; not written, retried every sweep), or
-    # when team identity needs a person: a club inserted as its own row because
-    # another ESPN team holds its name (team_namesakes; written, counted
-    # once), or an ESPN team id conflict (team_conflicts; that competition is
-    # skipped). Either way only after committing everything else in the
-    # sweep. A placeholder slot, a filled knockout slot or a re-drawn
-    # tennis/MMA slot is skipped or resolved by teams, never refused. So
+    # (no_winner_refused), or an MMA result ESPN reports final while the
+    # row at its slot is 'cancelled' on purpose (results_refused; the row
+    # stays as it is and the result is not recorded: a fought bout sat
+    # cancelled for 21 days when this was only a WARNING) — or when an
+    # MMA bout the scoreboard shows with no winner is still unconfirmed by
+    # ESPN's core API 12 hours after kickoff (no_winner_unconfirmed; not
+    # written, retried every sweep), or when team identity needs a person:
+    # a club inserted as its own row because another ESPN team holds its
+    # name (team_namesakes; written, counted once), or an ESPN team id
+    # conflict (team_conflicts; that competition is skipped). Either way
+    # only after committing everything else in the sweep. A placeholder
+    # slot, a filled knockout slot or a re-drawn tennis/MMA slot is skipped
+    # or resolved by teams, never refused (an MMA slot ESPN draws back is
+    # re-opened: fetch_upcoming.REDRAW_RELEASE_SQL). So
     # every compute_features* runs ALL_DONE: one bad fixture pages (the
     # fetch task fails) but never stops a whole sport's features,
     # predictions and recommendations — the FC Juárez fork lasted 11 days.

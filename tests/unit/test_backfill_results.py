@@ -70,6 +70,26 @@ def test_a_match_change_lands_in_one_plan_key(old, new, key):
     assert bf.classify_match(old, new) == key
 
 
+def test_the_two_changes_a_re_drawn_mma_slot_brings_are_other():
+    # Both on a row that was 'cancelled' before the run (fetch_upcoming.REDRAW_RELEASE_SQL): PLAN_KEYS is unchanged,
+    # so each is pinned under `other` — expected there since the re-draw fix, as the module docstring says.
+    released = _match(status="cancelled", metadata={"redrawn_espn_id": "401928114"})
+    reopened_and_fought = _match(**FINAL, metadata={"reopened_redrawn_espn_id": "401928114", "result_detail": "FINAL"})
+    stamped = _match(
+        status="cancelled",
+        metadata={
+            "redrawn_espn_id": "401928114",
+            "espn_status": bf.fu.DROPPED_FROM_CARD,
+            "status_source": "espn_scoreboard",
+            "dropped_from_event": "600061268",
+        },
+    )
+    assert bf.classify_match(released, reopened_and_fought) == "other"
+    assert bf.classify_match(released, stamped) == "other"
+    assert "other" in bf.WRITE_KEYS  # a re-run after success plans 0 of them
+    assert "fetch_upcoming.REDRAW_RELEASE_SQL" in bf.__doc__ and hasattr(bf.fu, "REDRAW_RELEASE_SQL")
+
+
 @pytest.mark.parametrize(
     "old, new, key",
     [
