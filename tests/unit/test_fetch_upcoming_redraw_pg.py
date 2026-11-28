@@ -298,6 +298,43 @@ def _errors(caplog) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
 
 
+class _WriterInBetween:
+    """The sweep's cursor, with another writer let in just before one statement runs: the row changes between the
+    sweep's read of it and its guarded write. Every other call goes straight to the real cursor."""
+
+    def __init__(self, cur, before_statement: str, change):
+        self._cur, self._before, self._change = cur, before_statement, change
+        self.let_in = 0
+
+    def execute(self, sql, params=None):
+        if sql == self._before:
+            self.let_in += 1
+            self._change(self._cur)
+        return self._cur.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+
+# A league that is not the UFC, with a row at the card's kickoff: another sport's, and a second one of the sport.
+OTHER_LEAGUES = [
+    pytest.param("tennis", fu.SPORT_CONFIGS["tennis"].leagues["atp"], id="tennis"),
+    pytest.param("mma", ("PFL", "PFL", "USA"), id="another MMA league"),
+]
+
+
+def _other_league_row(cur, sport: str, league_args: tuple, status: str, metadata: dict, espn=None) -> str:
+    league = str(fu.ensure_league(cur, fu.SPORT_CONFIGS[sport], *league_args))
+    sides = []
+    for name in ("Fritz", "Tsitsipas"):
+        cur.execute(
+            "INSERT INTO teams (name, normalized_name, sport) VALUES (%s, %s, %s) RETURNING id::text AS id",
+            (name, fu.normalize_team(name), sport),
+        )
+        sides.append(cur.fetchone()["id"])
+    return _row(cur, league, sides[0], sides[1], CARD, espn, status, metadata)
+
+
 # The three fighters of the incident (ESPN athlete ids as the 2026-11-07 scoreboard carries them; Brennan was not
 # on it, his id here is made up) and one bout that stays on the card throughout.
 BRENNAN, BASHI, CALDERON = ("Lucas Brennan", "4400001"), ("Austin Bashi", "5120304"), ("Carlos Calderon", "5125484")
@@ -724,6 +761,20 @@ class TestReopen:
         assert not {"redrawn_espn_id", "espn_status", "status_source", "dropped_from_event"} & set(row["metadata"])
         assert _counted() == {}
 
+    def test_only_the_listed_release_is_reopened_not_an_older_one_of_the_same_two_fighters(self, cur):
+        """Two releases of one ordered pair (a booking re-drawn months ago, and this card's): ESPN listing the
+        pairing at this card's slot re-opens the row at that slot and no other. An older row put back to
+        'scheduled' with no ESPN id would be what healing attaches a later listing to."""
+        league = _league(cur)
+        al, bo = _fighter(cur, "Al"), _fighter(cur, "Bo")
+        older = _row(cur, league, al, bo, CARD - timedelta(days=120), None, "cancelled", REDRAWN)
+        listed = _row(cur, league, al, bo, CARD, None, "cancelled", REDRAWN)
+        before, version = _match(cur, older), _tuple_version(cur, older)
+        assert _list(cur, league, _pre("555", CARD, "Al", "Bo")) == 1
+        assert (_match(cur, listed)["status"], _match(cur, listed)["external_ids"]) == ("scheduled", {"espn": "555"})
+        assert _match(cur, older) == before and _tuple_version(cur, older) == version
+        assert _count_matches(cur) == 2 and _counted() == {}
+
     @pytest.mark.parametrize(
         "sides, when",
         [(("Bo", "Al"), CARD), (("Al", "Bo"), CARD + timedelta(hours=1))],
@@ -940,14 +991,47 @@ class TestStamp:
         assert _match(cur, future)["metadata"] == REDRAWN and _match(cur, far)["metadata"] == REDRAWN
         assert _match(cur, inside)["metadata"] == {**REDRAWN, **DROP_PROOF}
 
+    def test_a_card_speaks_for_six_hours_either_side_and_no_more(self, cur):
+        """In absolute hours, so the constant itself is pinned (every other window test moves with
+        fu.CARD_WINDOW_HOURS). Widened to a day, a finished card would cancel the dropped rows of the card held the
+        day before or after and stamp their releases with ITS event id: the proof the daily clean-up deletes on."""
+        league, f = self._setup(cur)
+        first, last = CARD, MAIN  # the first and the last bout of CARD_WITHOUT_AL_V_BO
+        at_the_edge, just_past = timedelta(hours=6), timedelta(hours=6, minutes=1)
+        kickoffs = {
+            "inside, before": first - at_the_edge,
+            "inside, after": last + at_the_edge,
+            "outside, before": first - just_past,
+            "outside, after": last + just_past,
+        }
+        releases = {k: _row(cur, league, f["Al"], f["Bo"], t, None, "cancelled", REDRAWN) for k, t in kickoffs.items()}
+        dropped = {k: _row(cur, league, f["Bo"], f["Al"], t, f"11{i}") for i, (k, t) in enumerate(kickoffs.items())}
+        assert fu.cancel_dropped_bouts(cur, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 2
+        for where in kickoffs:
+            inside = where.startswith("inside")
+            assert _match(cur, releases[where])["metadata"] == ({**REDRAWN, **DROP_PROOF} if inside else REDRAWN), where
+            assert _match(cur, dropped[where])["status"] == ("cancelled" if inside else "scheduled"), where
+
     @pytest.mark.parametrize(
         "card, why",
         [
             (_card(EVENT, _comp("222", CARD, "Cy", "Di"), _comp("333", MAIN, "TBA", "Fy")), "could not be parsed"),
             (_card(EVENT, _comp("222", CARD, "Cy", "Di"), _comp("333", MAIN, "Ed", "Zed")), "'Zed' resolved to no row"),
+            # ESPN orders UFC competitors freely: the fighter with no row is as often the first one listed.
+            (_card(EVENT, _comp("222", CARD, "Cy", "Di"), _comp("333", MAIN, "Zed", "Ed")), "'Zed' resolved to no row"),
+            (
+                _card(EVENT, _comp("222", CARD, "Cy", "Di"), _comp("333", MAIN, "Zed", "Zod")),
+                "'Zed' and 'Zod' resolved to no row",
+            ),
             (_card(EVENT, _comp("222", CARD, "Cy", "Di"), _comp("333", MAIN, "Ed", "Fy", state="in")), None),
         ],
-        ids=["an unparseable competition", "an unresolved side", "an unfinished card"],
+        ids=[
+            "an unparseable competition",
+            "an unresolved side",
+            "an unresolved first side",
+            "two unresolved sides",
+            "an unfinished card",
+        ],
     )
     def test_a_card_that_proves_nothing_stamps_nothing_and_cancels_nothing(self, cur, caplog, card, why):
         league, f = self._setup(cur)
@@ -960,6 +1044,23 @@ class TestStamp:
         if why:
             said = [r.getMessage() for r in caplog.records if f"mma card {EVENT}" in r.getMessage()]
             assert len(said) == 1 and why in said[0] and "cannot prove a bout absent" in said[0]
+
+    def test_a_card_with_both_corners_of_a_bout_on_one_row_proves_nothing(self, cur, caplog):
+        """ESPN gives both corners of a competition one athlete id, so both resolve to the same fighter row: two
+        sides, one team id. The pairing that competition stands for is unknown, so the card proves nothing."""
+        league = _league(cur)
+        f = {n: _fighter(cur, n) for n in ("Al", "Bo", "Cy", "Di", "Fy")}
+        ed = _fighter(cur, "Ed", "55")
+        release = _row(cur, league, f["Al"], f["Bo"], CARD, None, "cancelled", REDRAWN)
+        dropped = _row(cur, league, f["Al"], f["Fy"], CARD, "111")
+        card = _card(EVENT, _comp("222", CARD, "Cy", "Di"), _comp("333", MAIN, ("Ed", "55"), ("Eddie", "55")))
+        with caplog.at_level(logging.WARNING):
+            assert fu.cancel_dropped_bouts(cur, MMA, league, [card]) == 0
+        assert _match(cur, release)["metadata"] == REDRAWN
+        assert _match(cur, dropped)["status"] == "scheduled"
+        said = [r.getMessage() for r in caplog.records if f"mma card {EVENT}" in r.getMessage()]
+        assert len(said) == 1 and f"'Ed' and 'Eddie' resolve to one row ({ed})" in said[0]
+        assert "cannot prove a bout absent" in said[0]
 
     def test_the_same_card_with_every_side_resolved_does_both(self, cur):
         # The control for the test above: nothing but the unresolved side stopped it.
@@ -1012,12 +1113,86 @@ class TestStamp:
         assert any(f"this sweep lists its ESPN competition {X}" in m for m in _errors(caplog))
 
     @pytest.mark.parametrize("metadata", TestReopen.NOT_A_RELEASE)
-    def test_a_cancel_that_is_not_a_release_is_never_stamped(self, cur, metadata):
+    def test_a_cancel_that_is_not_a_release_is_never_stamped(self, cur, caplog, metadata):
         league, f = self._setup(cur)
         row = _row(cur, league, f["Al"], f["Bo"], CARD, None, "cancelled", metadata)
         version = _tuple_version(cur, row)
-        assert fu.cancel_dropped_bouts(cur, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 0
+        with caplog.at_level(logging.WARNING):
+            assert fu.cancel_dropped_bouts(cur, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 0
         assert _match(cur, row)["metadata"] == metadata and _tuple_version(cur, row) == version
+        # Not even read as a candidate: one the stamp's own guard had to refuse would be an ERROR ('changed while
+        # stamping') on every 15-minute sweep for the 3 days the card stays in the window.
+        assert _errors(caplog) == [] and not [r for r in caplog.records if row in r.getMessage()]
+
+    @pytest.mark.parametrize("status, scores", [("finished", (1, 0)), ("postponed", (None, None))])
+    def test_a_row_that_is_not_cancelled_is_never_a_candidate_for_the_stamp(self, cur, caplog, status, scores):
+        # The release's marker on a row with another status (written by hand, or left by a repair).
+        league, f = self._setup(cur)
+        row = _row(cur, league, f["Al"], f["Bo"], CARD, None, status, REDRAWN, scores=scores)
+        before, version = _match(cur, row), _tuple_version(cur, row)
+        with caplog.at_level(logging.WARNING):
+            assert fu.cancel_dropped_bouts(cur, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 0
+        assert _match(cur, row) == before and _tuple_version(cur, row) == version
+        assert _errors(caplog) == [] and not [r for r in caplog.records if row in r.getMessage()]
+
+    def test_a_release_that_changed_before_the_stamp_is_reported_and_not_logged_as_stamped(self, cur, caplog):
+        """Between the candidate read and the guarded stamp another writer can commit (the grader, an operator
+        tool, the daily clean-up). The stamp then matches nothing: an ERROR, never a 'Stamped' line for a row that
+        was not stamped."""
+        league, f = self._setup(cur)
+        release = _row(cur, league, f["Al"], f["Bo"], CARD, None, "cancelled", REDRAWN)
+        claimed = {**REDRAWN, "status_source": "operator"}
+
+        def someone_claims_the_cancel(real):
+            real.execute("UPDATE matches SET metadata = %s::jsonb WHERE id = %s", (json.dumps(claimed), release))
+
+        sweep = _WriterInBetween(cur, fu.STAMP_REDRAW_SQL, someone_claims_the_cancel)
+        with caplog.at_level(logging.WARNING):
+            assert fu.cancel_dropped_bouts(sweep, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 0
+        assert sweep.let_in == 1
+        assert _match(cur, release)["metadata"] == claimed
+        said = [r for r in caplog.records if release in r.getMessage()]
+        assert [r.levelname for r in said] == ["ERROR"] and "changed while stamping" in said[0].getMessage()
+
+    def test_a_row_that_changed_before_the_cancel_is_reported_and_not_counted(self, cur, caplog):
+        # The same for the 'scheduled' row a finished card no longer lists: ESPN postpones it in between.
+        league, f = self._setup(cur)
+        dropped = _row(cur, league, f["Al"], f["Bo"], CARD, "111")
+
+        def it_is_postponed(real):
+            real.execute("UPDATE matches SET status = 'postponed' WHERE id = %s", (dropped,))
+
+        sweep = _WriterInBetween(cur, fu.STATUS_UPDATE_SQL, it_is_postponed)
+        with caplog.at_level(logging.WARNING):
+            assert fu.cancel_dropped_bouts(sweep, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 0
+        assert sweep.let_in == 1
+        got = _match(cur, dropped)
+        assert (got["status"], got["external_ids"], got["metadata"]) == ("postponed", {"espn": "111"}, {})
+        said = [r for r in caplog.records if dropped in r.getMessage()]
+        assert [r.levelname for r in said] == ["ERROR"] and "changed while cancelling" in said[0].getMessage()
+
+    @pytest.mark.parametrize("sport, league_args", OTHER_LEAGUES)
+    def test_a_finished_ufc_card_never_stamps_another_leagues_release(self, cur, sport, league_args):
+        """Tennis keeps a re-drawn slot final, and its re-draws are routine (25-50 a week): one whose kickoff falls
+        inside a UFC card's window must not get that card's stamp. Nor may a bout of another MMA league. The stamp
+        itself carries no league predicate: the candidate read is the only thing between the two."""
+        league, f = self._setup(cur)
+        control = _row(cur, league, f["Al"], f["Bo"], CARD, None, "cancelled", REDRAWN)
+        other = _other_league_row(cur, sport, league_args, "cancelled", dict(REDRAWN))
+        before, version = _match(cur, other), _tuple_version(cur, other)
+        assert fu.cancel_dropped_bouts(cur, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 0
+        assert _match(cur, control)["metadata"] == {**REDRAWN, **DROP_PROOF}  # the UFC release is stamped
+        assert _match(cur, other) == before and _tuple_version(cur, other) == version
+
+    @pytest.mark.parametrize("sport, league_args", OTHER_LEAGUES)
+    def test_a_finished_ufc_card_never_cancels_another_leagues_scheduled_row(self, cur, sport, league_args):
+        league, f = self._setup(cur)
+        control = _row(cur, league, f["Al"], f["Bo"], CARD, "111")
+        other = _other_league_row(cur, sport, league_args, "scheduled", {}, espn="9001")
+        before, version = _match(cur, other), _tuple_version(cur, other)
+        assert fu.cancel_dropped_bouts(cur, MMA, league, [_card(EVENT, *self.CARD_WITHOUT_AL_V_BO)]) == 1
+        assert _match(cur, control)["status"] == "cancelled"  # the UFC row the card dropped
+        assert _match(cur, other) == before and _tuple_version(cur, other) == version
 
     @pytest.mark.parametrize(
         "status, metadata",
@@ -1085,6 +1260,33 @@ class TestRefusedResult:
         assert any(
             "1 fight-card result(s) ESPN reports final for a row cancelled on purpose" in m for m in _errors(caplog)
         )
+
+    TWIN = "00000000-0000-0000-0000-000000000001"
+
+    @pytest.mark.parametrize(
+        "metadata, why",
+        [
+            ({}, "cancelled by hand or by a tool, not by a cancel ESPN reported"),
+            ({"orphan_of": TWIN}, f"a duplicate retired by label (metadata.orphan_of {TWIN}): the result belongs on"),
+            # A duplicate that was a re-drawn slot first is a duplicate: the repair is its twin, not a fork.
+            (
+                {"redrawn_espn_id": X, "orphan_of": TWIN},
+                f"a duplicate retired by label (metadata.orphan_of {TWIN}): the result belongs on",
+            ),
+            (
+                {"redrawn_espn_id": X, "status_source": "operator"},
+                f"a re-drawn slot of ESPN {X} that was not re-opened",
+            ),
+        ],
+        ids=["an operator's cancel", "a duplicate", "a duplicate that was a re-draw first", "another status_source"],
+    )
+    def test_the_refusal_names_what_made_the_cancel_final(self, cur, caplog, metadata, why):
+        """The one sentence that points the operator at the repair."""
+        league = _league(cur)
+        _row(cur, league, _fighter(cur, "Al"), _fighter(cur, "Bo"), CARD, None, "cancelled", metadata)
+        assert _results(cur, league, _comp("555", CARD, "Al", "Bo")) == 0
+        refusal = [m for m in _errors(caplog) if m.startswith("Refusing the mma result")]
+        assert len(refusal) == 1 and f"is 'cancelled' on purpose ({why}" in refusal[0]
 
     def test_a_release_the_id_cannot_reach_is_refused_loudly_not_reopened(self, cur, caplog):
         """ESPN re-used the id of a finished bout for this pairing: the id resolves that other row, which cannot be

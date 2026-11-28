@@ -340,6 +340,11 @@ class TestRefusedResult:
 
         cases = [
             ({"orphan_of": "twin-9"}, "a duplicate retired by label (metadata.orphan_of twin-9)"),
+            # A duplicate that was a re-drawn slot first is a duplicate: its twin is the repair, not a fork.
+            (
+                {"redrawn_espn_id": "401", "orphan_of": "twin-9"},
+                "a duplicate retired by label (metadata.orphan_of twin-9)",
+            ),
             ({"redrawn_espn_id": "401"}, "a re-drawn slot of ESPN 401 that was not re-opened"),
             ({}, "cancelled by hand"),
         ]
