@@ -614,7 +614,7 @@ def write_signature(plan: list[Planned]) -> dict[str, tuple]:
 # Reading the facts
 # ---------------------------------------------------------------------------
 
-_INTERVAL = "(%({})s || ' hours')::interval"
+_WINDOW = "(%(window)s || ' hours')::interval"
 _FLOOR = "m.match_date < %(as_of)s::timestamptz - (%(stale)s || ' hours')::interval"
 
 CANDIDATES_SQL = f"""
@@ -662,8 +662,8 @@ TWINS_SQL = f"""
       JOIN matches t ON t.id <> c.id AND t.home_team_id = c.home_team_id AND t.away_team_id = c.away_team_id
      WHERE c.id = ANY(%(ids)s::uuid[])
        AND t.status = 'finished'
-       AND t.match_date >= c.match_date - {_INTERVAL.format("window")}
-       AND t.match_date <= c.match_date + {_INTERVAL.format("window")}
+       AND t.match_date >= c.match_date - {_WINDOW}
+       AND t.match_date <= c.match_date + {_WINDOW}
        AND ((t.home_score IS NOT NULL AND t.away_score IS NOT NULL)
             OR t.metadata->>'{NO_WINNER_KEY}' = ANY(%(kinds)s))
      ORDER BY t.match_date, t.id
@@ -679,8 +679,8 @@ PAIR_ROWS_SQL = f"""
          OR (o.home_team_id = c.away_team_id AND o.away_team_id = c.home_team_id))
      WHERE c.id = ANY(%(ids)s::uuid[])
        AND o.status <> 'cancelled'
-       AND o.match_date >= c.match_date - {_INTERVAL.format("window")}
-       AND o.match_date <= c.match_date + {_INTERVAL.format("window")}
+       AND o.match_date >= c.match_date - {_WINDOW}
+       AND o.match_date <= c.match_date + {_WINDOW}
      ORDER BY o.match_date, o.id
 """
 
@@ -699,8 +699,8 @@ OTHER_BOUTS_SQL = f"""
                                            THEN o.away_team_id ELSE o.home_team_id END
      WHERE c.id = ANY(%(ids)s::uuid[])
        AND o.status <> 'cancelled'
-       AND o.match_date >= c.match_date - {_INTERVAL.format("window")}
-       AND o.match_date <= c.match_date + {_INTERVAL.format("window")}
+       AND o.match_date >= c.match_date - {_WINDOW}
+       AND o.match_date <= c.match_date + {_WINDOW}
      ORDER BY o.match_date, o.id
 """
 
@@ -1087,8 +1087,9 @@ def _j(v: Any) -> str:
 
 
 def archive_path(backup_dir: Path, now: Optional[datetime] = None) -> Path:
-    """Where this run's archive is written first: *.pending until the COMMIT returned."""
-    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    """Where this run's archive is written first: *.pending until the COMMIT returned. UTC stamp (to the
+    microsecond, as mma_orphan_cleanup's files) and pid: no two runs share a name, and the create is exclusive."""
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%S%fZ")
     return backup_dir / f"{TOOL}_{stamp}_{os.getpid()}.jsonl.gz.pending"
 
 

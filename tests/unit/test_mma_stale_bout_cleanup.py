@@ -7,8 +7,10 @@ drift), the Telegram page text and the plain-text sender it goes through."""
 
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import logging
+import os
 import re
 import sys
 from dataclasses import replace
@@ -841,6 +843,38 @@ def test_check_gates_names_each_part_of_the_after_state_that_moved():
     ]:
         with pytest.raises(msc.GuardError, match=why):
             msc.check_gates(before, {**before, "mma_matches": 28, **change}, 2)
+
+
+# --- the archive file -----------------------------------------------------------------------------------------------
+
+
+def test_the_archive_is_named_by_stamp_and_pid_and_starts_pending():
+    when = datetime(2026, 11, 28, 7, 40, 3, 123456, tzinfo=timezone.utc)
+    path = msc.archive_path(Path("/app/backups"), when)
+    assert path == Path(f"/app/backups/mma_stale_bout_cleanup_20261128T074003123456Z_{os.getpid()}.jsonl.gz.pending")
+    archive = msc.ArchiveFile(path)
+    assert archive.final.name == path.name.removesuffix(".pending") and archive.final.name.endswith(".jsonl.gz")
+    assert archive.rolledback.name == archive.final.name + ".rolledback"
+
+
+def test_the_archive_file_is_exclusive_and_only_ever_renames_what_it_created(tmp_path):
+    archive = msc.ArchiveFile(tmp_path / "run.jsonl.gz.pending")
+    assert archive.rollback() is None and list(tmp_path.iterdir()) == []  # nothing written: nothing to rename
+    archive.write(['{"table": "matches"}', '{"table": "odds"}'])
+    assert archive.created and archive.rows == 2 and [p.name for p in tmp_path.iterdir()] == ["run.jsonl.gz.pending"]
+    with gzip.open(archive.pending, "rt", encoding="utf-8") as fh:
+        assert fh.read() == '{"table": "matches"}\n{"table": "odds"}\n'
+
+    second = msc.ArchiveFile(archive.pending)  # another run that drew the same name
+    with pytest.raises(FileExistsError):
+        second.write(["x"])
+    assert not second.created and second.rollback() is None and archive.pending.exists()  # the first file is intact
+
+    assert archive.commit() == tmp_path / "run.jsonl.gz" and [p.name for p in tmp_path.iterdir()] == ["run.jsonl.gz"]
+    other = msc.ArchiveFile(tmp_path / "other.jsonl.gz.pending")
+    other.write(["y"])
+    assert other.rollback() == tmp_path / "other.jsonl.gz.rolledback"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["other.jsonl.gz.rolledback", "run.jsonl.gz"]
 
 
 # --- arguments ------------------------------------------------------------------------------------------------------

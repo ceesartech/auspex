@@ -816,6 +816,13 @@ def test_a_fighters_other_bout_a_week_on_is_not_a_second_spelling_question(w):
     assert out.code == 0 and out.deleted == 1 and w.match(d) is None
 
 
+def test_a_fighters_other_cancelled_bout_says_nothing_about_a_second_spelling(w):
+    w.fighter("Zed", espn=None)  # no athlete id: had Al FOUGHT Zed, Al v Bo would be held
+    rows = w.drop(("Al", "Bo", "111"), ("Al", "Zed", "112"))  # but the card dropped both bouts: neither was fought
+    out = w.run(apply=True)
+    assert out.code == 0 and out.deleted == 2 and all(w.match(row) is None for row in rows)
+
+
 def test_a_dropped_row_whose_pairing_is_listed_again_nearby_is_held_and_so_is_the_new_row(w):
     (d,) = w.drop(("Al", "Bo", "111"))
     again = w.row("Bo", "Al", CARD + timedelta(hours=48), espn="222")  # re-listed in the other order, never resulted
@@ -1840,6 +1847,63 @@ def test_a_planned_row_the_archive_cannot_read_stops_the_run(w, monkeypatch):
     assert w.fingerprint() == before and w.archives() == []  # never created: nothing to rename
 
 
+def test_an_unexpected_error_inside_the_transaction_rolls_back_and_is_logged_with_its_traceback(w, monkeypatch, caplog):
+    _gate_world(w)
+
+    def bug(cur):
+        raise KeyError("recs_md5")
+
+    monkeypatch.setattr(msc, "read_counts", bug)
+    before = w.fingerprint()
+    with caplog.at_level(logging.ERROR, logger=LOG):
+        out = w.run(apply=True)
+    assert out.code == 1 and out.cause.startswith("unexpected KeyError") and w.fingerprint() == before
+    assert "Traceback" in caplog.text and "ROLLED BACK — nothing committed" in caplog.text and w.archives() == []
+
+
+class _CommitIsLost:
+    """The run's connection, except that COMMIT never returns an answer (the server went away as it was sent)."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def commit(self):
+        raise psycopg2.OperationalError("server closed the connection unexpectedly")
+
+
+def test_a_commit_that_fails_leaves_the_archive_pending_and_says_the_outcome_is_unknown(w, caplog):
+    k = _gate_world(w)
+    with caplog.at_level(logging.ERROR, logger=LOG):
+        out = msc.run(_CommitIsLost(w.conn), msc.Options(apply=True, backup_dir=w.backups))
+    w.conn.rollback()  # in this simulation the transaction was never committed
+    assert out.code == 1 and out.cause.startswith("COMMIT failed (server closed the connection unexpectedly)")
+    assert "the outcome is unknown" in out.cause and (out.deleted, out.retired) == (0, 0)
+    (left,) = w.archives()  # neither committed nor rolled back: the file says so
+    assert left.endswith(".jsonl.gz.pending") and out.archive.name == left
+    assert {ln["row"]["id"] for ln in read_archive(out.archive) if ln["table"] == "matches"} == {k["delete"], k["fork"]}
+    assert "check whether they still exist" in caplog.text and "DONE" not in caplog.text
+    assert w.match(k["delete"]) is not None
+    assert w.run(apply=True).code == 0  # the next run plans afresh from what the database holds
+
+
+def test_a_committed_run_whose_archive_cannot_be_renamed_names_the_file_that_is_the_record(w, monkeypatch, caplog):
+    k = _gate_world(w)
+
+    def read_only(self):
+        raise OSError("Read-only file system")
+
+    monkeypatch.setattr(msc.ArchiveFile, "commit", read_only)
+    with caplog.at_level(logging.ERROR, logger=LOG):
+        out = w.run(apply=True)
+    assert out.code == 1 and out.cause.startswith("committed, but the archive could not be renamed")
+    assert (out.deleted, out.retired) == (1, 1) and w.match(k["delete"]) is None  # the writes are in
+    (left,) = w.archives()
+    assert left.endswith(".jsonl.gz.pending") and f"{out.archive} IS the reversal record" in caplog.text
+
+
 # ── REPEATABLE READ, locks, a busy database ───────────────────────────
 
 
@@ -1973,6 +2037,50 @@ def test_the_lock_does_not_stall_an_mma_insert(w, dsn, monkeypatch):
     monkeypatch.setattr(msc, "write_archive", meanwhile)
     out = w.run(apply=True)
     assert out.code == 0 and inserted == [True]
+
+
+def test_nothing_can_change_under_the_planned_rows_or_their_twins_while_the_transaction_is_open(w, dsn, monkeypatch):
+    """What the two row locks are for. FOR UPDATE on a planned row: a child row another session adds needs the
+    row for its foreign-key check, so it waits, and nothing can slip in between the archive and the DELETE.
+    FOR SHARE on a retired row's twin: it cannot stop being the finished bout while the label is written."""
+    d, k = _two_writes(w)
+    real = msc.write_archive
+    blocked = {}
+    attempts = {
+        "a prediction on the row being deleted": (
+            "INSERT INTO predictions (match_id, model_name, model_version, prediction_type, predicted_outcome, "
+            "confidence, probabilities) VALUES (%s, 'ensemble_mma_ml', 'late', 'moneyline', 'home', 0.6, '{}')",
+            d,
+        ),
+        "odds on the row being retired": (
+            "INSERT INTO odds (match_id, bookmaker, market_type, selection, odds_decimal) "
+            "VALUES (%s, 'late', 'moneyline', 'home', 1.9)",
+            k["fork"],
+        ),
+        "the twin stops being finished": ("UPDATE matches SET status = 'postponed' WHERE id = %s", k["twin"]),
+        "the twin is deleted": ("DELETE FROM matches WHERE id = %s", k["twin"]),
+    }
+
+    def meanwhile(cur, archive, writes, reach):
+        for what, (statement, row) in attempts.items():
+            other = psycopg2.connect(**dsn)
+            try:
+                with other.cursor() as oc:
+                    oc.execute("SET lock_timeout = '300ms'")
+                    try:
+                        oc.execute(statement, (row,))
+                        blocked[what] = False
+                    except pg_errors.LockNotAvailable:
+                        blocked[what] = True
+            finally:
+                other.rollback()
+                other.close()
+        return real(cur, archive, writes, reach)
+
+    monkeypatch.setattr(msc, "write_archive", meanwhile)
+    out = w.run(apply=True)
+    assert out.code == 0 and (out.deleted, out.retired) == (1, 1)
+    assert blocked == dict.fromkeys(attempts, True)
 
 
 # ── the prod-shaped scenario (2026-11-28) and the 11-07 backfill ──────
@@ -2346,3 +2454,33 @@ def test_prod_the_backfill_first_then_apply(w):
     assert final.code == 0 and counts(final) == SEVEN_KEPT
     assert {decision(final, f) for f in ids["forks"]} == {("KEEP", "retired_duplicate")}
     assert decision(final, HOLLAND_SMITH) == ("KEEP", "rec_home")
+
+
+# ── the command line, end to end ──────────────────────────────────────
+
+
+def test_main_runs_the_dry_run_then_the_apply_and_pages_only_on_a_non_zero_exit(w, dsn, monkeypatch, tmp_path):
+    (d,) = w.drop(("Al", "Bo"))
+    lost = w.row("Ed", "Fy", CARD)
+    sent = []
+    monkeypatch.setattr(msc.telegram_notify, "send_plain_text", lambda text: sent.append(text) or "sent")
+    acks = tmp_path / "acks.csv"
+    acks.write_text("match_id,reason,evidence\n", encoding="utf-8")
+    url = f"postgresql://{dsn['user']}@/{dsn['dbname']}?host={dsn['host']}"
+    argv = ["--database-url", url, "--backup-dir", str(w.backups), "--ack-list", str(acks)]
+
+    assert msc.main(argv) == 3 and w.match(d) is not None  # the DAG's report-only command: nothing written
+    assert len(sent) == 1 and "scheduled_no_result, held 6 days: backfill that card" in sent[0]
+    assert sent[0].startswith(
+        "mma_stale_bout_cleanup exit 3 (dry run): anomalies held\n"
+        "PLAN delete=1 retire=0 keep=0 acked=0 wait=0 anomaly=1\n"
+        f"- {lost[:8]} Ed v Fy "
+    )
+    assert msc.main(argv + ["--apply"]) == 3 and w.match(d) is None  # the safe write is in, the anomaly still pages
+    assert len(sent) == 2 and sent[1].startswith(
+        "mma_stale_bout_cleanup exit 3 (apply): anomalies held\nPLAN delete=1 "
+    )
+
+    acks.write_text(f"match_id,reason,evidence\n{lost},scheduled_no_result,never on ESPN's card; reviewed\n")
+    assert msc.main(argv + ["--apply"]) == 0 and len(sent) == 2  # acknowledged: exit 0 and no page
+    assert msc.main(argv + ["--apply", "--max-deletes", "-1"]) == 2 and len(sent) == 3 and "unusable request" in sent[2]
