@@ -753,6 +753,15 @@ def _split_fighter_ours_without_an_id(w):
     return d
 
 
+def _split_fighter_with_the_same_athlete_id(w):
+    # both fighter rows carry Bo's ESPN athlete id (a split stamped on both): the same person, so the bout was fought
+    bo_athlete = w.one("SELECT external_ids->>'espn' AS espn FROM teams WHERE id = %s", w.fighter("Bo"))["espn"]
+    w.fighter("Bo Two", espn=bo_athlete)
+    (d,) = w.drop(("Al", "Bo", "111"), on_card=(("Al", "Bo Two"),))
+    w.finished("Al", "Bo Two", CARD)
+    return d
+
+
 ANOMALIES = [
     (_open_rec_on_a_dropped_row, "open_rec"),
     (_open_rec_via_a_prediction, "open_rec"),
@@ -780,6 +789,7 @@ ANOMALIES = [
     (_dropped_then_stamped_with_an_espn_id, "dropped_with_espn_id"),
     (_split_fighter, "possible_second_spelling"),
     (_split_fighter_ours_without_an_id, "possible_second_spelling"),
+    (_split_fighter_with_the_same_athlete_id, "possible_second_spelling"),
 ]
 
 
