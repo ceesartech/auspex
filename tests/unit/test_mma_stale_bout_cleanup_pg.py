@@ -1178,6 +1178,17 @@ def test_the_twin_window_is_the_runs_own(w):
     assert out.code == 0 and out.retired == 1
 
 
+def test_a_wider_twin_window_reaches_the_retire_statement_too(w):
+    """The RETIRE statement re-asserts the window of THIS run, not the default: a twin 80 h away is one under
+    --twin-window-hours 100, in the plan and in the guarded write alike."""
+    k = w.fork(hours=80)
+    out = w.run(apply=True)  # the default 72 h: no twin, and no pair row either
+    assert out.retired == 0 and decision(out, k["fork"]) == ("ANOMALY", "scheduled_no_result")
+    out = w.run(apply=True, twin_window_hours=100)
+    assert out.code == 0 and out.retired == 1 and decision(out, k["fork"]) == ("RETIRE", "pinned_duplicate")
+    assert w.match(k["fork"])["metadata"]["orphan_of"] == k["twin"]
+
+
 @pytest.mark.parametrize("hours, held", [(72, True), (73, False), (-72, True), (-73, False)])
 def test_the_pair_window_has_two_bounds(w, hours, held):
     (d,) = w.drop(("Al", "Bo", "111"))
