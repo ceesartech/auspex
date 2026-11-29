@@ -2602,6 +2602,37 @@ def test_a_connection_lost_inside_the_write_transaction_is_reported_as_rolled_ba
     assert w.run(apply=True).code == 0  # the next run plans afresh and goes through
 
 
+@pytest.mark.parametrize("apply", [False, True])
+def test_a_connection_lost_while_the_plan_is_read_is_exit_1_with_its_cause(w, dsn, monkeypatch, caplog, apply):
+    """The same dead connection, one phase earlier: the read fails, and so does the ROLLBACK after it. run() must
+    still return its exit 1 naming the read's error; it used to raise the rollback's InterfaceError instead."""
+    (d,) = w.drop(("Al", "Bo", "111"))
+    victim = psycopg2.connect(**dsn)
+    real = msc.load_facts
+
+    def killed(cur, *args):
+        pid = victim.info.backend_pid
+        w.exec("SELECT pg_terminate_backend(%s)", pid)
+        deadline = time.monotonic() + 10
+        while w.one("SELECT count(*) AS n FROM pg_stat_activity WHERE pid = %s", pid)["n"]:
+            assert time.monotonic() < deadline, "the backend did not go away"
+            time.sleep(0.02)
+        return real(cur, *args)
+
+    monkeypatch.setattr(msc, "load_facts", killed)
+    try:
+        with caplog.at_level(logging.ERROR, logger=LOG):
+            out = msc.run(victim, msc.Options(apply=apply, backup_dir=w.backups))
+    finally:
+        victim.close()
+    assert out.code == 1 and out.plan == [] and out.cause.startswith("reading the plan failed: ")
+    assert "InterfaceError" not in out.cause and "connection" in out.cause
+    errors = tool_log(caplog, logging.ERROR)
+    assert errors[0].startswith("ROLLBACK itself failed (InterfaceError: connection already closed)")
+    assert errors[1].startswith("ERROR: reading the plan failed (") and errors[1].endswith("— nothing written")
+    assert w.match(d) is not None and w.archives() == []
+
+
 def test_a_committed_run_whose_archive_cannot_be_renamed_names_the_file_that_is_the_record(w, monkeypatch, caplog):
     k = _gate_world(w)
 
