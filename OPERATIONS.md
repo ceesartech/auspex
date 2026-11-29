@@ -463,14 +463,32 @@ It makes two writes and nothing else:
   carry). Nothing moves and no rec is rewritten.
 
 Every other stale row is held and listed on every run: **KEEP** (expected for
-ever: a row a rec is filed on, a retired duplicate, an acknowledged row),
-**WAIT** (a write that waits for the next backup) or **ANOMALY** (a person must
-look; the ERROR line carries the remedy). It never touches a fighter (`teams`)
-row, a rec or a prediction, and it never takes a backup.
+ever: a bout that would be deleted but for a rec filed on it — `rec_home`; a
+retired duplicate; an acknowledged row), **WAIT** (a write that waits for the
+next backup) or **ANOMALY** (a person must look; the ERROR line carries the
+remedy). It never touches a fighter (`teams`) row, a rec or a prediction, and
+it never takes a backup.
+
+A rec on a cancelled row does not make it a keeper by itself. The grader voids
+every open rec on a cancelled bout 72 h after kickoff, fought or not, so a
+cancelled row without ESPN's dropped-from-card proof (a re-drawn slot no
+finished card has spoken for, ESPN's own cancel, an operator's cancel) is an
+ANOMALY with or without a rec: that is how a fought bout whose result missed
+its row is noticed. `rec_home` needs the same proof and passes the same checks
+as a DELETE; the rec's foreign key is the only reason the row stays.
 
 **The DAG is report-only until `APPLY_ENABLED` is flipped** (below): the daily
 task is the tool's dry run. It writes nothing, and it still turns red (and
 pages) while a row needs a person.
+
+**The first run comes at deploy, not at 07:40.** A new DAG with a past
+`start_date` and `catchup=False` gets its first run for the most recent 07:40
+already gone, so the first dry run (and its two pages, while an anomaly stands)
+starts minutes after the DAG is first parsed, at whatever hour that is. If it
+lands while the same deploy is recreating the api container the task fails with
+137 or docker's own exit 1; it is not retried, so re-trigger it ("Manually
+trigger an Airflow DAG" above) or wait for 07:40. The same happens wherever the
+DAG's row is new (a reset Airflow metadata database), with apply enabled too.
 
 ### Reading a run
 
@@ -487,23 +505,27 @@ DONE deleted=7 retired=6                                                        
 ```
 
 The same lines, any time, without writing anything (a READ ONLY transaction, no
-file; like the daily run it sends a Telegram page when it exits non-zero):
+file; like the daily run it sends a Telegram page when it exits non-zero). Keep
+the `timeout 300`, as the DAG does: `docker compose exec -T` does not forward an
+interrupt, so a Ctrl-C leaves the process running in the container.
 
 ```bash
-docker compose exec -T api python /app/scripts/mma_stale_bout_cleanup.py
+docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanup.py
 ```
 
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Done, or nothing to do | — |
-| 1 | An error; a row that changed between the plan and the lock, or was busy (`busy / changed since plan`); a refused guard or after-state gate. Everything was rolled back. | Read the `ROLLED BACK — nothing committed: …` line. Busy / changed: nothing to do, the next run plans afresh. A gate or guard (`the after-state does not hold`, `rows that do not cascade reference the delete set`, `the foreign-key catalog is not one this tool was reviewed for`): a schema or a writer this tool does not know — do not force it; pause the DAG and review. `COMMIT failed … the outcome is unknown`: see the `.pending` archive below. An unusable ack list (`the ack list is unusable`): fix `scripts/data/mma_stale_bout_acks.csv`. |
+| 1 | An error; a row that changed between the plan and the lock, or was busy (`busy / changed since plan`); a plan that could not be read (`reading the plan failed`); a refused guard or after-state gate. Everything was rolled back. | Read the `ROLLED BACK — nothing committed: …` line. Busy / changed: nothing to do, the next run plans afresh. `reading the plan failed … lock timeout`: something held a table lock on `matches` (a migration, a VACUUM FULL, a wrapper's DDL) for more than 10 s; nothing to do once it is gone. A lost connection (`server closed the connection`, a `ROLLBACK itself failed` line): nothing was committed and the archive is renamed `.rolledback`. A gate or guard (`the after-state does not hold`, `rows that do not cascade reference the delete set`, `the foreign-key catalog is not one this tool was reviewed for`): a schema or a writer this tool does not know — do not force it; pause the DAG and review. `COMMIT failed … the outcome is unknown`: see the `.pending` archive below. An unusable ack list (`the ack list is unusable`): fix `scripts/data/mma_stale_bout_acks.csv`. |
 | 2 | Over a cap (`OVER CAP …`), or an unusable request (`REFUSED (exit 2): …`: a mistyped flag, `--stale-after-hours` under 96, a bad `--as-of`, no database url). Nothing was written, not even the writes under the cap. | Over a cap: review the plan, then the one-off below. The DAG passes no flag but `--apply`, so an unusable request only comes from a manual run. |
 | 3 | Anomalies are held. In apply mode the safe writes were committed first. | Each `ROW … -> ANOMALY <reason> — <remedy>` line says what to do; resolve it or acknowledge it (the ack list below). It exits 3 every day until then. |
 | 4 | The backup precondition failed (`BACKUP refused: …`). Nothing was written. | The tool wants the newest dump of the database in `/app/backups` that B2 holds with the same size (a dump still uploading is skipped; without `BACKUP_S3_BUCKET` the newest local dump), at most 30 h old. Fix `db_backup_daily` ("When db_backup_daily fails" above); the next run goes through. No flag skips this check. |
 
 Codes that are not the tool's: **124** — `timeout 300` fired inside the
-container (the tool bounds its B2 call at 60 s and its lock wait at 10 s, so
-something is stuck; nothing is committed unless a `DONE` line was logged);
+container. The tool bounds its B2 call at 60 s and, in the plan's read as in
+the write, every lock wait at 10 s and every statement at 60 s, and each of
+those ends as its own exit 4 or 1 with a page: so 124 means something else is
+stuck. Nothing is committed unless a `DONE` line was logged;
 **137** — the api container was restarted or killed mid-run (a deploy, the
 Sunday retrain's reload); **1 with no tool output** — `docker compose exec`
 itself failed (the api container is not running). For 124 and 137, look in
@@ -526,16 +548,56 @@ docker compose exec -T airflow-scheduler airflow dags details mma_stale_bout_cle
 docker compose exec -T airflow-scheduler airflow dags list-runs mma_stale_bout_cleanup -o json
 ```
 
+### Resolving an anomaly
+
+The ERROR line of each anomaly ends with what to do, worded for that row (the
+page carries the same sentence). What the sentences rely on:
+
+- **`redrawn_unproven`, `scheduled_no_result`: backfill the card.** The sentence
+  names the days to pass: `backfill_results.py --sport mma --dates <day
+  before>,<kickoff's UTC date>`. ESPN files a card under its US date, so a bout
+  at 01:00 UTC on the 8th is on the 7th's card; the kickoff's UTC date alone is
+  often the wrong day. A dry run that prints `results=0` read no card at all:
+  wrong days, not an unchanged row — do not acknowledge the row on that. After
+  an apply, recompute the fighters' features as the MMA wrapper does:
+  `docker compose exec -T api python /app/scripts/compute_features_mma.py
+  --all-finished --force`. Only when the card was read and the row still does
+  not change is it a row to review and acknowledge.
+- **`open_rec`** is never acknowledged, and the sentence depends on the row:
+  a pending rec on a duplicate of a finished bout with both scores is
+  `repair_stranded_recs.py --sport mma`'s; a rec on a `scheduled` row with no
+  result anywhere needs the card backfilled first (the result settles it; a
+  bout the card drops is cancelled and the grader voids the rec) —
+  `repair_stranded_recs.py` plans nothing for it and refuses `--void-no-twin`
+  for MMA; anything else (a `placed` rec, which is set back to `pending` first;
+  a twin with no winner; a card that proves nothing) needs a reviewed manual
+  settle or void.
+- **`unpinned_duplicate`** goes through `repair_fixture_orphans.py --sport mma`,
+  pinned to exactly that row. **Never run that tool's MMA `--apply` without a
+  reviewed `--expect-rows` list** (it refuses one since 2026-11-28): it reads
+  no metadata, and its plan deletes every stale row without a finished twin —
+  the rows this job holds for a person among them (an unproven re-drawn slot
+  was a FOUGHT bout on 2026-11-07).
+- The page shows the first 8 characters of a row's id; the full id an ack needs
+  is on the row's `ROW` line in the task log, or in a dry run.
+
 ### The ack list
 
 `scripts/data/mma_stale_bout_acks.csv` (columns `match_id,reason,evidence`; `#`
-lines are comments). An ANOMALY a person has reviewed and decided to leave as
-it is goes here, with the reason exactly as the ROW line prints it and what was
-checked. `scripts/` is bind-mounted, so the commit takes effect with the next
-run: the row is then `KEEP acked` and no longer exits 3. A row that later
-classifies otherwise is reported again and its ack is logged as `STALE ACK …`
-(WARNING) until it is removed from the file. `open_rec` can never be listed,
-and a malformed file stops the run (exit 1) before it reads the database.
+lines are comments; UTF-8 — a file saved in another encoding stops the run).
+An ANOMALY a person has reviewed and decided to leave as it is goes here, with
+the reason exactly as the ROW line prints it and what was checked. `scripts/`
+is bind-mounted, so the commit takes effect with the next run: the row is then
+`KEEP acked` and no longer exits 3. A row that later classifies otherwise is
+reported again and its ack is logged as `STALE ACK …` (WARNING) until it is
+removed from the file. `open_rec` can never be listed, and a malformed file
+stops the run (exit 1) before it reads the database.
+
+The same list **holds a write**: a row the tool plans to DELETE or RETIRE that
+a person wants kept is listed under the reason its ROW line prints
+(`dropped_from_card` or `pinned_duplicate`) and is `KEEP acked` from the next
+run on. That is what keeps a row whose delete or label was reversed by hand
+(below). The list can only stop a write or a page; nothing in it causes a write.
 
 ### Over a cap
 
@@ -545,8 +607,8 @@ retires per run. Over any, nothing of either kind is written. After reviewing
 the plan, run once by hand with the cap raised to the reviewed counts:
 
 ```bash
-docker compose exec -T api python /app/scripts/mma_stale_bout_cleanup.py                 # the plan
-docker compose exec -T api python /app/scripts/mma_stale_bout_cleanup.py --apply \
+docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanup.py     # the plan
+docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanup.py --apply \
     --max-deletes-per-card <N> --max-deletes <N> --max-retires <N>
 ```
 
@@ -563,9 +625,9 @@ docker compose exec -T api python /app/scripts/mma_stale_bout_cleanup.py --apply
 3. To stop it: flip the constant back, or pause the DAG (it has its own pause,
    unlike a pipeline task).
 
-A first apply can also be run by hand (`--apply`, same defaults) before the
-flip. Either way a write needs the backup precondition above, and a row that
-changed after the accepted dump was taken waits one more night (`WAIT
+A first apply can also be run by hand (`timeout 300 … --apply`, same defaults)
+before the flip. Either way a write needs the backup precondition above, and a
+row that changed after the accepted dump was taken waits one more night (`WAIT
 backup_soak`): a bout cancelled or stamped today is deleted tomorrow.
 
 ### The archive, and reversing a run
@@ -578,8 +640,8 @@ happened:
 | File | Meaning |
 |---|---|
 | `….jsonl.gz` | Committed: everything it lists was written. |
-| `….jsonl.gz.rolledback` | The run rolled back after writing the archive: nothing it lists was written. Safe to delete. |
-| `….jsonl.gz.pending` | The run died around the COMMIT (killed, connection lost): outcome unknown. Check whether its `matches` ids still exist (deleted rows) or carry `orphan_of` (retired rows). |
+| `….jsonl.gz.rolledback` | The run rolled back after writing the archive (a refused guard or gate, or the connection lost before COMMIT was sent): nothing it lists was written. Safe to delete. |
+| `….jsonl.gz.pending` | The run died around the COMMIT (killed, or the connection lost as COMMIT was sent): outcome unknown. Check whether its `matches` ids still exist (deleted rows) or carry `orphan_of` (retired rows). |
 
 Lines are in re-insert order: first each written `matches` row (`action`,
 `reason`, `twin_id`, price counts and the full row as it was), then, for the
@@ -587,23 +649,47 @@ deleted rows, every row of every table the foreign-key catalog shows cascading
 from `matches(id)` (`table`, `via`, `row`). To reverse — prod writes, so with a
 verified backup and operator approval, as any other:
 
-- a **DELETE**: re-insert the `matches` row with its own id (both fighter rows
-  still exist: the tool never deletes one), then the other tables' rows in file
-  order with their own ids;
-- a **RETIRE**: `UPDATE matches SET status = '<the archived row's status>',
-  metadata = metadata - 'orphan_of' - 'orphan_note' WHERE id = '<id>'`.
+1. **Pause `mma_stale_bout_cleanup` first** (or flip `APPLY_ENABLED` back). A
+   restored row is exactly the row the tool wrote: the next apply deletes a
+   re-inserted row again at once, and labels an un-retired one again after one
+   night of backup soak.
+2. A **DELETE**: re-insert each line in file order, every row with its own id
+   (`<table>` is the line's `table`, `<row json>` its `row`):
+   `INSERT INTO <table> SELECT * FROM jsonb_populate_record(NULL::<table>,
+   '<row json>'::jsonb)`. The `matches` row needs both fighter (`teams`) rows.
+   This tool never deletes one, but `scripts/ops/mma_orphan_cleanup.sh` deletes
+   bout-less fighter rows: if a fighter of the row is gone, re-insert that
+   `teams` row first, from that wrapper's own archive
+   (`mma_orphan_cleanup_apply_<stamp>.jsonl.gz`, same directory).
+3. A **RETIRE**: `UPDATE matches SET status = '<the archived row's status>',
+   metadata = metadata - 'orphan_of' - 'orphan_note' WHERE id = '<id>'`.
+4. **To keep the row**, add it to the ack list (above) under the reason the run
+   wrote it for — `dropped_from_card` for a reversed DELETE, `pinned_duplicate`
+   for a reversed RETIRE — with the evidence, and commit that before unpausing.
+   Without the ack the reversal lasts until the next run.
 
-The dump the run accepted (the `BACKUP ok` line names it) holds the same rows.
+The dump the run accepted (the `BACKUP ok` line names it) holds each written
+`matches` row as it was. A child row (a prediction, a price, a feature row)
+added to a bout after that dump was taken is in the archive only: the soak
+compares the bout's own `updated_at` with the dump, not its children's.
 
 ### With the MMA ops wrappers
 
-The wrappers under `scripts/ops/` refuse to start while any
-`/app/scripts/*.py … --apply` runs in the api container. So an MMA wrapper
-started in the seconds the daily apply runs aborts at its step 0, before its
-backup: just run it again. The reverse is not guarded: before running a wrapper
-that pins a plan (dry run, then an apply pinned to it), pause
-`mma_stale_bout_cleanup` so it cannot write between the two, and unpause it
-afterwards.
+Three wrappers refuse to start while any `/app/scripts/*.py … --apply` runs in
+the api container: `mma_orphan_cleanup.sh`, `mma_identity_cleanup.sh` and
+`settle_mma_held_rows.sh`. Started in the seconds the daily apply runs, they
+abort at their step 0, before their backup: just run them again.
+
+**`merge_mma_fighters.sh` and `repair_stranded_recs_mma.sh` have no such
+check**, and they wrap the tools this job's own remedies name
+(`pair_row_nearby`, `possible_second_spelling`, `open_rec`,
+`unpinned_duplicate`); nor does a tool run directly (`backfill_results.py`,
+`repair_fixture_orphans.py`). And no wrapper is guarded the other way round.
+So before any of them — and before every wrapper that pins a plan (dry run,
+then an apply pinned to it) — **pause `mma_stale_bout_cleanup`** so it cannot
+write under them or between the two steps, and unpause it afterwards. A
+collision is not silent (their pinned plans and this job's row guards refuse a
+row that changed), but it costs a failed run.
 
 ### Known limits and the open follow-up
 
@@ -611,7 +697,12 @@ afterwards.
   or at a moved kickoff, still forks a new row; the released row then shows up
   here as `pair_row_nearby` or `unpinned_duplicate`.
 - ESPN's own `STATUS_CANCELED` on a bout is not taken as delete proof
-  (`cancel_unproven`): review, then ack.
+  (`cancel_unproven`): review, then ack. That holds with a rec filed on the
+  row too: a cancelled bout that had a rec needs the ack just the same.
+- A `matches` row with no league has no sport and is never read (the tool
+  reads MMA rows); one with no status is reported (`stale_unknown_status`),
+  one with no `updated_at` is never written (`no_updated_at`). Nothing in the
+  pipeline writes any of the three.
 - **Prices left on two retired duplicates (deferred).** The finished twins
   `7fe2017a` (Magny v Brahimaj, 2026-08-15) and `8ebfa6d4` (Nzechukwu v Gaziev,
   2026-08-22) hold no odds; their duplicates `84cdc8e7` (14 odds, 181

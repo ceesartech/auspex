@@ -27,10 +27,24 @@ its own Telegram page saying which and why; notify_failure sends Airflow's.
   only page twice; the next day's run is the retry.
 * `timeout 300` INSIDE the container: execution_timeout only kills the
   host-side compose client, and a killed `docker exec` client does not stop
-  the exec'd process. The tool bounds its own B2 call and its locks well
-  under that, so 124 (the timeout fired) means something is stuck.
+  the exec'd process. The tool bounds its own B2 call (60 s) and, in the
+  plan's read as in the write, every lock wait (10 s) and every statement
+  (60 s); each of those ends as the tool's own exit 4 or 1 with its page. So
+  124 (the timeout fired) means something else is stuck.
 * is_paused_upon_creation False: new DAGs start paused on this deployment,
   and a paused clean-up is a silent failure.
+* THE FIRST RUN IS AT DEPLOY, NOT AT 07:40. With catchup False and a
+  start_date already past, Airflow 3.3's cron trigger timetable gives a new
+  DAG its first run for the most recent 07:40 gone by, which is due at once:
+  the run (and, while an anomaly stands, its two pages) starts minutes after
+  the dag-processor first parses this file, at whatever hour that is. Live on
+  creation is what makes it so, and a paused clean-up would be worse. In
+  report-only mode that run is a dry run. If it lands while the same deploy
+  is recreating the api container it fails with 137 or docker's own exit 1,
+  and with retries 0 the next attempt is the next 07:40: re-trigger it or
+  wait. The same holds wherever the DAG's row is new (a reset Airflow
+  metadata database), apply enabled or not; the tool's backup and soak
+  preconditions apply to that run as to any other.
 """
 
 from __future__ import annotations

@@ -6,7 +6,9 @@ retires MMA duplicates with the same label and deletes dropped bouts by
 fetch_upcoming's marker, and grade_completed_matches voids recs by those keys.
 A key spelled differently on one side would leave recs open, or a proof
 unread, without a word, so the spellings are pinned against the constants of
-the tool that owns each."""
+the tool that owns each. So are the SHAPES fetch_upcoming writes for the
+clean-up to read: a re-drawn slot a finished card stamped (proof for the
+clean-up, still final for the upserts) and a re-opened row (never proof)."""
 
 from __future__ import annotations
 
@@ -68,3 +70,52 @@ def test_the_mma_cleanups_delete_proof_is_the_marker_fetch_upcoming_stamps():
     for status in set(fu.ESPN_CANCEL_STATUSES) - {fu.DROPPED_FROM_CARD}:
         assert not msc.drop_proof({**proof, "espn_status": status})
     assert f"'{msc.REDRAWN_KEY}'" in fu.ESPN_CANCELLED_SQL  # the re-draw marker the tool names its anomaly by
+
+
+def test_a_redrawn_slot_a_finished_card_stamped_is_proof_for_the_cleanup_and_final_for_the_upserts():
+    """The shape fetch_upcoming.cancel_dropped_bouts stamps on a re-draw release its finished card does not list:
+    the drop marker beside the re-draw marker. Two tools read it and must keep reading it differently: the
+    clean-up as ESPN's never-fought proof (it deletes the row), both upserts as final (espn_cancelled is False, so
+    they never revive it; only a re-open does)."""
+    stamped = {
+        "espn_status": fu.DROPPED_FROM_CARD,
+        "status_source": msc.STATUS_SOURCE_ESPN,
+        "dropped_from_event": "600061268",
+        msc.REDRAWN_KEY: "401928114",
+    }
+    assert msc.drop_proof(stamped)
+    assert not fu.espn_cancelled("cancelled", stamped) and fu.redraw_release("cancelled", stamped)
+    # the release before any card spoke for it: no proof, so the clean-up reports it (redrawn_unproven)
+    bare = {msc.REDRAWN_KEY: "401928114"}
+    assert not msc.drop_proof(bare) and fu.redraw_release("cancelled", bare)
+    # one key, spelled once on each side: the marker the release writes is the one the clean-up names it by
+    assert f"{{t}}.metadata ? '{msc.REDRAWN_KEY}'" in fu.REDRAW_RELEASE_SQL
+    assert f"'{msc.REDRAWN_KEY}'" in fu.REDRAW_RELEASE_SQL.format(t="matches")
+
+
+def test_a_reopened_row_can_never_read_as_proof_or_as_a_release():
+    """A re-open (fetch_upcoming._reopen_redrawn_release) must take off every key the clean-up's proof and the
+    release predicate read, or a bout ESPN lists again, and that is then fought, could be deleted as 'dropped'."""
+    assert {"espn_status", "status_source", msc.REDRAWN_KEY} <= set(fu.REOPEN_CLEARS)
+    stamped = {
+        "espn_status": fu.DROPPED_FROM_CARD,
+        "status_source": msc.STATUS_SOURCE_ESPN,
+        "dropped_from_event": "600061268",
+        "cancelled_espn_id": "401928114",
+        msc.REDRAWN_KEY: "401928114",
+        "season_type": "regular",
+    }
+    reopened = {k: v for k, v in stamped.items() if k not in fu.REOPEN_CLEARS} | {fu.REOPENED_KEY: "401928114"}
+    assert reopened == {"season_type": "regular", fu.REOPENED_KEY: "401928114"}
+    for status in ("scheduled", "cancelled"):  # whatever is done to the row's status afterwards
+        assert not msc.drop_proof(reopened) and not fu.redraw_release(status, reopened)
+    # the history key is its own key: it is neither the re-draw marker nor proof, and nothing reads it as one
+    assert fu.REOPENED_KEY != msc.REDRAWN_KEY and fu.REOPENED_KEY not in fu.REOPEN_CLEARS
+    assert not msc.drop_proof({fu.REOPENED_KEY: "401928114"})
+    assert fu.REOPENED_KEY not in fu.ESPN_CANCELLED_SQL and fu.REOPENED_KEY not in fu.REDRAW_RELEASE_SQL
+    # re-opened, then dropped by the finished card (the existing scheduled-row cancel): proof again, with history
+    dropped_again = {**reopened, "espn_status": fu.DROPPED_FROM_CARD, "status_source": msc.STATUS_SOURCE_ESPN}
+    assert msc.drop_proof(dropped_again) and fu.espn_cancelled("cancelled", dropped_again)
+    # re-opened, then released again: both keys, no proof
+    released_again = {**reopened, msc.REDRAWN_KEY: "401928114"}
+    assert not msc.drop_proof(released_again) and fu.redraw_release("cancelled", released_again)

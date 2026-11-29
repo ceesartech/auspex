@@ -140,8 +140,15 @@ POSTPONED_AT_KEY = "postponed_at"
 # A cancelled match (an ESPN cancel or abandonment, an operator's cancel, a
 # re-drawn tennis/MMA slot) voids its open recs once its kickoff is this old,
 # the same shape as the postponement rule. A cancelled row that is a
-# DUPLICATE of a played fixture (repair_fixture_orphans' metadata.orphan_of)
-# is not voided: its recs settle from the twin (repair_stranded_recs).
+# DUPLICATE of a played fixture (metadata.orphan_of: written for soccer by
+# repair_fixture_orphans, for MMA by mma_stale_bout_cleanup, under this one
+# key) is not voided: its recs settle from the twin (repair_stranded_recs).
+# The void asks for no proof that the match was not played. For MMA that
+# matters: a re-drawn slot is not final (fetch_upcoming.REDRAW_RELEASE_SQL),
+# and a rec voided on one stays void if the row is later re-opened and
+# finished. So a void rec is no evidence either way: mma_stale_bout_cleanup
+# reports a cancelled MMA row without ESPN's dropped-from-card proof as an
+# anomaly whether or not a rec is filed on it.
 CANCELLED_VOID_HOURS = 72
 CANCELLED_VOID_RESULT = "void: match cancelled"
 ORPHAN_OF_KEY = "orphan_of"
@@ -742,8 +749,10 @@ def void_recs_on_cancelled_matches(cur) -> tuple[int, int]:
     written after kickoff) a 'pending' rec on such a row from its twin and
     re-points it there; it does not touch 'placed', so a 'placed' one is set
     back to 'pending' first. repair_fixture_orphans never retires a row that
-    holds an open rec (CANCEL_PINNED_SQL), so this needs a rec written or
-    re-opened on the row afterwards."""
+    holds an open rec (CANCEL_PINNED_SQL), nor does mma_stale_bout_cleanup
+    (its RETIRE refuses a row with any rec filed on it, or an open rec on its
+    prediction), so this needs a rec written or re-opened on the row
+    afterwards."""
     voided = refused = 0
     for rec in list_recs_on_cancelled_matches(cur):
         if rec.get("orphan_of"):

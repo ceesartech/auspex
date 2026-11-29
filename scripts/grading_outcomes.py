@@ -137,6 +137,12 @@ NFL_TOTAL_MODEL_NAME = "ensemble_nfl_tot"
 # duplicate stays pending (it is never settled from the twin, and never voided
 # by this convention) until a person settles it. No such rec existed when this
 # was written (2026-11-02).
+# scripts/mma_stale_bout_cleanup.py (2026-11-28) is the exception, and what
+# makes the limit loud: its own twin query takes a bout recorded with no
+# winner for a twin (it writes a label, which reads no score). It retires a
+# rec-pinned duplicate of such a bout, reports a pending rec on one every day
+# (open_rec: no tool settles it, a reviewed manual void) and an unpinned one
+# with the plan repair_fixture_orphans makes for it (delete_no_twin).
 NO_WINNER_KEY = "no_winner"
 NO_WINNER_DETAIL_KEY = "no_winner_detail"
 NO_WINNER_DRAW = "draw"

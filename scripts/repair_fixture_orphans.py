@@ -15,9 +15,12 @@ the RECOMMENDATIONS; this tool does the rest.
 WHAT THIS DOES
 --------------
 Candidates: rows of --sport with status 'scheduled' (tennis/MMA also
-'cancelled', set by the re-draw fix) whose kickoff is older than
---stale-after-hours (default 96 h, past the results path's 3-day look-back
-so a row the pipeline could still heal is never touched).
+'cancelled': for tennis a re-drawn slot; for MMA also a bout a finished card
+dropped, ESPN's own cancel and a duplicate mma_stale_bout_cleanup.py retired
+by label — this tool reads no metadata and cannot tell them apart) whose
+kickoff is older than --stale-after-hours (default 96 h, past the results
+path's 3-day look-back so a row the pipeline could still heal is never
+touched).
 
 Each candidate's twin is chosen by repair_stranded_recs.find_twins +
 select_twin — the SAME rule the rec repair used: identical orientation,
@@ -46,6 +49,16 @@ status finished, both scores present, nearest kickoff within
                post-kickoff prices, superseded duplicates, features_cache).
   no twin     -> tennis/MMA: DELETE (a pairing that never played: a re-drawn
                slot, a walkover); its prices have no result to train on.
+               MMA, since 2026-11-28: a re-drawn slot is NOT proof that the
+               pairing never played. ESPN can draw a slot back, and one such
+               bout was fought while its row sat 'cancelled' (UFC 2026-11-07;
+               fetch_upcoming.REDRAW_RELEASE_SQL has the incident): this
+               tool's plan would have deleted it. The daily
+               mma_stale_bout_cleanup.py now deletes the MMA rows ESPN's
+               finished card PROVED never fought (it reads the metadata) and
+               holds every other one for a person. This tool still plans all
+               of them as deletes, so an MMA --apply is refused unless it is
+               pinned row by row (--expect-rows): never a bare apply.
                That holds only once the days ESPN resulted are in: no UFC
                bout before 2026-07-10 was ever resulted (results ingestion
                shipped 07-13 with a 3-day look-back), and on 2026-11-01 44
@@ -145,7 +158,9 @@ five days out (scripts/data/mma_stale_rows_hold_20261101.csv).
 are evidence) of EVERY row the run may write: the plan's writes must be
 exactly those rows, actions and twins, or the run refuses before it writes
 anything (the dry run too: it then exits with the refusal and no audit CSV).
-It pins an apply row by row where --expect-plan pins only the counts.
+It pins an apply row by row where --expect-plan pins only the counts. For
+--sport mma it is REQUIRED with --apply (see "no twin" above): the plan is
+made without reading metadata, so only a reviewed list says which rows go.
 
 RUN ORDER (soccer; scripts/ops/soccer_repair_runbook.sh runs it, each step
 through its own wrapper)
@@ -239,7 +254,15 @@ ALLOWED_SPORTS = ("tennis", "mma", "soccer")
 DEFAULT_STALE_AFTER_HOURS = 96
 MIN_STALE_AFTER_HOURS = 96  # the results path looks back 3 days; never race it
 
-# 'cancelled' is a tennis/MMA re-drawn slot (fetch_upcoming._release_redrawn_slot).
+# 'cancelled' is, for tennis, a re-drawn slot (fetch_upcoming._release_redrawn_slot).
+# For MMA it is no longer only that: also a bout a finished card dropped
+# (cancel_dropped_bouts), ESPN's own cancel, and a duplicate that
+# mma_stale_bout_cleanup.py retired by label (metadata.orphan_of — the shape
+# that makes soccer read 'scheduled' only; it holds a rec's prediction, so it is
+# left here: has_recs). And an MMA re-drawn slot is not final: ESPN can draw
+# it back, and one was fought (fetch_upcoming.REDRAW_RELEASE_SQL). This tool
+# reads no metadata, so it cannot tell those apart: an MMA --apply must be
+# pinned row by row (--expect-rows; parse_args refuses a bare one).
 # A soccer 'cancelled' row was set on purpose — an abandoned match, or a
 # pinned orphan this tool already retired — so soccer reads 'scheduled' only.
 CANDIDATE_STATUSES = {
@@ -1264,6 +1287,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise UnsafeRequest("--batch-size must be >= 1")
     if args.postponed_list is not None and args.sport != "soccer":
         raise UnsafeRequest("--postponed-list is for soccer")
+    if args.apply and args.sport == "mma" and args.expect_rows is None:
+        # This tool reads no metadata: its MMA plan deletes (delete_no_twin) every stale row without a finished
+        # twin, the rows the daily mma_stale_bout_cleanup.py holds for a person among them — an unproven re-drawn
+        # slot (one such bout was FOUGHT, UFC 2026-11-07), a row never resulted. A dry run is always allowed.
+        raise UnsafeRequest(
+            "--sport mma --apply needs --expect-rows: this tool reads no metadata, so its MMA plan deletes rows "
+            "the daily mma_stale_bout_cleanup.py holds for a person (an unproven re-drawn slot, a row never "
+            "resulted) — list the reviewed rows, and --hold-list every other planned row"
+        )
     args.as_of = _aware(args.as_of, "--as-of") if args.as_of else datetime.now(timezone.utc)
     if args.as_of > datetime.now(timezone.utc):
         # a later instant would reach rows younger than the results path's look-back

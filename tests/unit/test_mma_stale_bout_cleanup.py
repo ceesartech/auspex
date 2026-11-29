@@ -172,6 +172,14 @@ TRUTH = [
     ("left live", facts(status="live"), "ANOMALY", "stale_live", None),
     ("left postponed (beats the retire)", fork(status="postponed"), "ANOMALY", "stale_postponed", None),
     ("a status nobody knows", facts(status="abandoned"), "ANOMALY", "stale_unknown_status", None),
+    ("no status at all (NULL passes the column's CHECK)", facts(status=None), "ANOMALY", "stale_unknown_status", None),
+    (
+        "no status at all beats the retire",
+        fork(status=None),
+        "ANOMALY",
+        "stale_unknown_status",
+        None,
+    ),
     ("no home fighter", facts(home_team_id=None), "ANOMALY", "missing_fighter", None),
     ("no away fighter (beats the retire)", fork(away_team_id=None), "ANOMALY", "missing_fighter", None),
     # 4. a duplicate of a finished bout
@@ -217,6 +225,20 @@ TRUTH = [
     (
         "a dropped row with a finished twin and no rec is never deleted",
         facts(twins=(twin(),)),
+        "ANOMALY",
+        "unpinned_duplicate",
+        TWIN,
+    ),
+    (
+        "a pinned duplicate with no updated_at is never written (the guard and the soak both read it)",
+        fork(updated_at=None),
+        "ANOMALY",
+        "no_updated_at",
+        TWIN,
+    ),
+    (
+        "unpinned beats a missing updated_at",
+        fork(updated_at=None, recs_via_prediction=()),
         "ANOMALY",
         "unpinned_duplicate",
         TWIN,
@@ -291,14 +313,91 @@ TRUTH = [
         "scheduled_no_result",
         None,
     ),
-    # 8. cancelled, no twin
+    # 8. cancelled, no twin. A rec filed on the row is its home ONLY when the row would otherwise be deleted:
+    #    the grader voids every open rec on a cancelled row 72 h after kickoff, so a rec proves nothing, and a
+    #    fought bout whose result missed its row must stay an anomaly whether or not it carried a rec.
     ("a void rec filed on the row", facts(recs_by_match=("void",)), "KEEP", "rec_home", None),
     ("a history row filed on the row", facts(history_by_match=2), "KEEP", "rec_home", None),
     (
-        "the rec home beats missing proof and an ESPN id",
-        facts(metadata={"redrawn_espn_id": "1"}, espn_id="1", recs_by_match=("lost",)),
+        "the rec home whose rec's prediction sits on the row too (prod's Holland v Smith)",
+        facts(recs_by_match=("void",), recs_via_prediction=(via("void", ROW),)),
         "KEEP",
         "rec_home",
+        None,
+    ),
+    (
+        "the rec home beats another rec filed elsewhere",
+        facts(recs_by_match=("void",), recs_via_prediction=(via(match_id=OTHER),)),
+        "KEEP",
+        "rec_home",
+        None,
+    ),
+    (
+        "the rec home of a re-drawn slot a finished card proved absent",
+        facts(metadata={**PROOF, "redrawn_espn_id": "401928114"}, recs_by_match=("void",)),
+        "KEEP",
+        "rec_home",
+        None,
+    ),
+    (
+        "the rec home is not written, so it needs no updated_at",
+        facts(updated_at=None, history_by_match=1),
+        "KEEP",
+        "rec_home",
+        None,
+    ),
+    (
+        "a rec does not make a home of a re-drawn slot without proof (nor does an ESPN id on it)",
+        facts(metadata={"redrawn_espn_id": "1"}, espn_id="1", recs_by_match=("lost",)),
+        "ANOMALY",
+        "redrawn_unproven",
+        None,
+    ),
+    (
+        "a void rec on a re-drawn slot without proof (the fought bout prod was left with, had it carried a rec)",
+        facts(
+            metadata={"season_type": "regular", "redrawn_espn_id": "401928114"},
+            espn_id="401933235",
+            recs_by_match=("void",),
+            recs_via_prediction=(via("void", ROW),),
+        ),
+        "ANOMALY",
+        "redrawn_unproven",
+        None,
+    ),
+    (
+        "a void rec on an operator's cancel",
+        facts(metadata={}, recs_by_match=("void",)),
+        "ANOMALY",
+        "cancel_unproven",
+        None,
+    ),
+    (
+        "a void rec on ESPN's own STATUS_CANCELED",
+        facts(metadata={**PROOF, "espn_status": "STATUS_CANCELED"}, recs_by_match=("void",)),
+        "ANOMALY",
+        "cancel_unproven",
+        None,
+    ),
+    (
+        "a history row on a cancel without proof",
+        facts(metadata={}, history_by_match=1),
+        "ANOMALY",
+        "cancel_unproven",
+        None,
+    ),
+    (
+        "a rec on a dropped row that still holds an ESPN id",
+        facts(espn_id="401933235", recs_by_match=("void",)),
+        "ANOMALY",
+        "dropped_with_espn_id",
+        None,
+    ),
+    (
+        "a rec on a dropped row whose fighter may have fought the other one under a second fighter row",
+        facts(other_bouts=(other_bout("home", None),), recs_by_match=("void",)),
+        "ANOMALY",
+        "possible_second_spelling",
         None,
     ),
     (
@@ -387,6 +486,20 @@ TRUTH = [
         "possible_second_spelling",
         None,
     ),
+    (
+        "a dropped bout with no updated_at is never written",
+        facts(updated_at=None),
+        "ANOMALY",
+        "no_updated_at",
+        None,
+    ),
+    (
+        "a second-spelling question beats a missing updated_at",
+        facts(updated_at=None, other_bouts=(other_bout("home", None),)),
+        "ANOMALY",
+        "possible_second_spelling",
+        None,
+    ),
     ("a dropped bout", facts(), "DELETE", "dropped_from_card", None),
     (
         "a dropped bout whose fighter met a different, identified opponent",
@@ -428,16 +541,152 @@ def test_the_truth_table_reaches_every_anomaly_reason_and_each_has_a_remedy():
 def test_the_remedies_the_design_names():
     r = msc.REMEDIES
     backfill = (
-        "backfill that card: backfill_results.py --sport mma --dates <date> (dry run, then --apply --expect-plan)"
+        "backfill that card: backfill_results.py --sport mma --dates <dates> (dry run, then --apply --expect-plan)"
     )
     assert r["scheduled_no_result"].startswith(backfill) and r["redrawn_unproven"] == r["scheduled_no_result"]
+    # a backfill of the wrong day leaves the row as it was: the sentence must not send that operator to the ack list
+    assert "results=0 read no card (the wrong days)" in r["scheduled_no_result"]
+    assert r["scheduled_no_result"].endswith(
+        "if the card was read and the row does not change, review, then add it to the ack list"
+    )
+    assert "compute_features_mma.py --all-finished --force" in r["scheduled_no_result"]  # what the MMA wrapper runs
     assert r["pair_row_nearby"].startswith("one bout on two rows: merge_mma_fighters.py with a reviewed fold")
     for part in ("repair_fixture_orphans.py --sport mma dry run", "--expect-rows", "merge_delete", "--hold-list"):
         assert part in r["unpinned_duplicate"]
     assert "grade_completed_matches.py --match-id <twin>" in r["unpinned_duplicate"]
     assert r["unpinned_duplicate"].endswith("check that card's fetch_upcoming logs")
     assert r["possible_second_spelling"].startswith("one fighter under two rows? merge_mma_fighters.py")
-    assert "repair_stranded_recs.py" in r["open_rec"] and "ack list" not in r["open_rec"]
+    for sentence in (r["open_rec"], msc.OPEN_REC_BACKFILL, msc.OPEN_REC_MANUAL):
+        assert "ack list" not in sentence and sentence.endswith("never acked") and ".py" in sentence
+    assert "repair_stranded_recs.py --sport mma" in r["open_rec"]
+    assert msc.UNPINNED_NO_WINNER.endswith("review, then add it to the ack list")
+
+
+# --- the remedy for one row: the sentence, with the row's own values ------------------------------------------------
+
+
+def _planned(f) -> "msc.Planned":
+    (p,) = msc.plan_rows([f], {})
+    return p
+
+
+def test_card_days_names_both_days_a_utc_kickoff_can_be_filed_under():
+    # ESPN files a card under its US date. The 2026-11-07 card's early bouts are at 22:00Z that day, its main card
+    # at 01:00Z on the 8th (scratchpad payload sb_20261107.json): the kickoff's UTC date alone is the wrong day.
+    assert msc.card_days(datetime(2026, 11, 8, 1, 0, tzinfo=timezone.utc)) == "2026-11-07,2026-11-08"
+    assert msc.card_days(datetime(2026, 11, 7, 22, 0, tzinfo=timezone.utc)) == "2026-11-06,2026-11-07"
+    assert msc.card_days(datetime(2027, 1, 1, 3, 0, tzinfo=timezone.utc)) == "2026-12-31,2027-01-01"
+    # a kickoff carried in another zone is read in UTC, as the ROW line prints it
+    tokyo = timezone(timedelta(hours=9))
+    assert msc.card_days(datetime(2026, 11, 8, 10, 0, tzinfo=tokyo)) == "2026-11-07,2026-11-08"
+
+
+def test_the_backfill_remedy_carries_the_cards_days_not_a_placeholder():
+    late = facts(metadata={"redrawn_espn_id": "401911641"}, match_date=datetime(2026, 11, 8, 1, 0, tzinfo=timezone.utc))
+    sentence = msc.remedy(_planned(late))
+    assert sentence.startswith(
+        "backfill that card: backfill_results.py --sport mma --dates 2026-11-07,2026-11-08 (dry run, then --apply "
+        "--expect-plan); "
+    )
+    assert "<" not in sentence
+    never = fork(twins=(), recs_via_prediction=())  # scheduled_no_result, kickoff 2026-11-07T22:00Z
+    assert "--dates 2026-11-06,2026-11-07 " in msc.remedy(_planned(never))
+
+
+def test_the_remedy_names_the_twin():
+    sentence = msc.remedy(_planned(fork(recs_via_prediction=())))
+    assert f"grade_completed_matches.py --match-id {TWIN};" in sentence and "<twin>" not in sentence
+    assert "listing exactly this row as merge_delete" in sentence
+
+
+def test_an_unpinned_duplicate_of_a_bout_with_no_winner_is_not_sent_to_a_merge_the_tool_cannot_plan():
+    # repair_fixture_orphans.py reads a twin only with both scores: for this row its plan is delete_no_twin, so
+    # an --expect-rows list that says merge_delete (the usual sentence) would refuse.
+    draw = fork(recs_via_prediction=(), twins=(twin(home_score=None, away_score=None, no_winner="draw"),))
+    p = _planned(draw)
+    assert p.decision == msc.Decision("ANOMALY", "unpinned_duplicate", TWIN)
+    sentence = msc.remedy(p)
+    assert sentence == msc.UNPINNED_NO_WINNER.replace("<twin>", TWIN)
+    assert "delete_no_twin" in sentence and "merge_delete" not in sentence and "ack list" in sentence
+
+
+OPEN_REC_ROWS = [
+    # (what, facts, the sentence): repair_stranded_recs.py plans a rec only in the first two
+    ("a pending rec on a scheduled duplicate of a scored bout", fork(recs_by_match=("pending",)), "twin"),
+    (
+        "a pending rec on a retired duplicate",
+        fork(status="cancelled", metadata=dict(ORPHAN), orphan_target=INTACT, recs_by_match=("pending",)),
+        "twin",
+    ),
+    (
+        "a pending rec on a scheduled row with no result anywhere (repair_stranded_recs plans nothing: no twin)",
+        fork(twins=(), recs_via_prediction=(), recs_by_match=("pending",)),
+        "backfill",
+    ),
+    (
+        "a placed rec on a scheduled row with no result anywhere (the backfill's grader settles placed too)",
+        fork(twins=(), recs_via_prediction=(), recs_by_match=("placed",)),
+        "backfill",
+    ),
+    (
+        "a placed rec on a duplicate (repair_stranded_recs reads only pending)",
+        fork(recs_by_match=("placed",)),
+        "manual",
+    ),
+    (
+        "a pending rec on a duplicate of a bout with no winner (repair_stranded_recs wants both scores)",
+        fork(recs_by_match=("pending",), twins=(twin(home_score=None, away_score=None, no_winner="draw"),)),
+        "manual",
+    ),
+    (
+        "a pending rec whose bout sits finished on a reversed row (a backfill writes nothing new)",
+        fork(twins=(), recs_via_prediction=(), recs_by_match=("pending",), pair_rows=PAIR),
+        "manual",
+    ),
+    (
+        "an open rec that reaches the row only through its prediction",
+        fork(recs_via_prediction=(via("pending"),)),
+        "manual",
+    ),
+    ("a pending rec on a cancelled row the grader has not voided", facts(recs_by_match=("pending",)), "manual"),
+    (
+        "twins that disagree",
+        fork(recs_by_match=("pending",), twins=(twin(1), twin(3, OTHER, 0, 1))),
+        "manual",
+    ),
+]
+
+
+@pytest.mark.parametrize("what, f, which", OPEN_REC_ROWS, ids=[r[0] for r in OPEN_REC_ROWS])
+def test_the_open_rec_remedy_names_a_tool_that_plans_this_row(what, f, which):
+    p = _planned(f)
+    assert p.decision == msc.Decision("ANOMALY", "open_rec")
+    want = {"twin": msc.REMEDIES["open_rec"], "backfill": msc.OPEN_REC_BACKFILL, "manual": msc.OPEN_REC_MANUAL}[which]
+    assert msc.open_rec_remedy(f) == want
+    sentence = msc.remedy(p)
+    assert "<" not in sentence and sentence.endswith("never acked")
+    if which == "twin":
+        assert f"settle it from the twin {TWIN} with repair_stranded_recs.py --sport mma" in sentence
+    elif which == "backfill":
+        assert "backfill_results.py --sport mma --dates 2026-11-06,2026-11-07 " in sentence
+        assert "repair_stranded_recs" not in sentence
+    else:
+        assert (
+            "no tool settles it as it stands" in sentence and "set a 'placed' rec back to 'pending' first" in sentence
+        )
+
+
+def test_every_remedy_ends_in_a_tool_or_the_ack_list_and_leaves_no_placeholder_behind():
+    seen = set()
+    for what, f, _action, _reason, _twin in TRUTH:
+        p = _planned(f)
+        if p.decision.action != "ANOMALY":
+            continue
+        sentence = msc.remedy(p)
+        seen.add(p.decision.reason)
+        assert "<dates>" not in sentence and "<twin>" not in sentence, what
+        assert sentence.endswith("review, then add it to the ack list") or ".py" in sentence, what
+    assert seen == set(msc.REMEDIES)
 
 
 # --- the twin selection ---------------------------------------------------------------------------------------------
@@ -524,6 +773,64 @@ def test_a_missing_ack_list_is_an_error_not_an_empty_list(tmp_path):
         msc.load_acks(tmp_path / "nope.csv")
 
 
+ACK_ROW = f"{ROW},cancel_unproven,Adrian Yañez v Mantas Kondratavičius: ESPN lists it STATUS_CANCELED; reviewed\n"
+
+
+def test_an_ack_list_saved_with_a_byte_order_mark_loads(tmp_path):
+    # a spreadsheet's "CSV UTF-8" starts the file with a BOM: it must not hide the first '#', or the header
+    p = tmp_path / "acks.csv"
+    p.write_bytes(("# reviewed rows only\nmatch_id,reason,evidence\n" + ACK_ROW).encode("utf-8-sig"))
+    assert p.read_bytes().startswith(b"\xef\xbb\xbf#")
+    (ack,) = msc.load_acks(p).values()
+    assert (ack.match_id, ack.reason) == (ROW, "cancel_unproven") and "Yañez" in ack.evidence
+    p.write_bytes(("match_id,reason,evidence\n" + ACK_ROW).encode("utf-8-sig"))  # no comment line: the header first
+    assert list(msc.load_acks(p)) == [ROW]
+
+
+@pytest.mark.parametrize(
+    "content, why",
+    [
+        # a spreadsheet's default export on Windows: 'ñ' is the single byte 0xF1, not UTF-8
+        (("match_id,reason,evidence\n" + ACK_ROW).encode("cp1252", errors="replace"), "UnicodeDecodeError"),
+        (("# Yañez\nmatch_id,reason,evidence\n").encode("latin-1"), "UnicodeDecodeError"),
+        # one field over the csv module's limit (an unclosed quote swallowing the rest of a file does this)
+        (f'match_id,reason,evidence\n{ROW},cancel_unproven,"{"x" * 140_000}\n'.encode(), "Error: field larger than"),
+    ],
+    ids=["cp1252", "latin-1 comment", "csv field limit"],
+)
+def test_an_ack_list_that_is_not_utf8_csv_is_refused_as_a_malformed_list(tmp_path, content, why):
+    p = tmp_path / "acks.csv"
+    p.write_bytes(content)
+    with pytest.raises(msc.AckListError, match="not a UTF-8 CSV file") as caught:
+        msc.load_acks(p)
+    assert why in str(caught.value) and str(p) in str(caught.value)
+
+
+def test_a_person_can_hold_a_write_through_the_ack_list_under_the_reason_the_row_line_prints(tmp_path):
+    p = _acks(tmp_path, f"{ROW},dropped_from_card,the 11-29 delete was reversed by hand: keep the row")
+    acks = msc.load_acks(p)
+    assert acks == {ROW: msc.Ack(ROW, "dropped_from_card", "the 11-29 delete was reversed by hand: keep the row")}
+    (held,) = msc.plan_rows([facts()], acks)
+    assert held.classified == msc.Decision("DELETE", "dropped_from_card")
+    assert held.decision == msc.Decision("KEEP", "acked") and msc.writes_of([held]) == []
+    assert msc.row_line(held).endswith("cancelled -> KEEP acked (dropped_from_card)")
+    assert msc.summarize([held]) == {"delete": 0, "retire": 0, "keep": 0, "acked": 1, "wait": 0, "anomaly": 0}
+    assert msc.stale_acks([held], acks) == [] and msc.check_caps([held], 0, 0, 0) == []
+
+    retire = {ROW: msc.Ack(ROW, "pinned_duplicate", "un-retired by hand on 11-29; reviewed")}
+    (held,) = msc.plan_rows([fork()], retire)
+    assert held.classified == msc.Decision("RETIRE", "pinned_duplicate", TWIN)
+    assert held.decision == msc.Decision("KEEP", "acked", TWIN) and msc.apply_soak([held], T0) == [held]
+
+    # the hold is for the write it names, and for nothing else
+    (other,) = msc.plan_rows([fork()], acks)  # listed as a delete, planned as a retire
+    assert other.decision == msc.Decision("RETIRE", "pinned_duplicate", TWIN)
+    assert "now classifies RETIRE pinned_duplicate" in msc.stale_acks([other], acks)[0]
+    (kept,) = msc.plan_rows([facts(recs_by_match=("void",))], acks)
+    assert kept.decision == msc.Decision("KEEP", "rec_home") and len(msc.stale_acks([kept], acks)) == 1
+    assert msc.HOLDABLE_WRITES == {"dropped_from_card": "DELETE", "pinned_duplicate": "RETIRE"}
+
+
 def test_an_ack_holds_only_the_anomaly_it_names():
     redrawn = facts(metadata={"redrawn_espn_id": "401928114"})
     ack = {ROW: msc.Ack(ROW, "redrawn_unproven", "reviewed")}
@@ -559,8 +866,13 @@ def test_a_write_waits_until_a_dump_holds_the_row():
         facts(id=f"0000000{i}-0000-4000-8000-000000000000", updated_at=u)
         for i, u in enumerate((stamp - timedelta(seconds=1), stamp, stamp + timedelta(hours=1), None))
     )
-    plan = msc.plan_rows([older, at, newer, unknown], {})
-    assert [p.decision.action for p in plan] == ["DELETE"] * 4
+    plan = msc.plan_rows([older, at, newer], {})
+    assert [p.decision.action for p in plan] == ["DELETE"] * 3
+    # classify() never plans a write for a row without updated_at (it would wait here for ever, at INFO: the
+    # anomaly says so instead); the soak still holds one handed to it, whoever built that plan
+    assert msc.classify(unknown) == msc.Decision("ANOMALY", "no_updated_at")
+    delete = msc.Decision("DELETE", "dropped_from_card")
+    plan.append(msc.Planned(unknown, delete, delete))
     soaked = msc.apply_soak(plan, stamp)
     assert [(p.decision.action, p.decision.reason) for p in soaked] == [
         ("DELETE", "dropped_from_card"),
@@ -709,6 +1021,7 @@ RETIRE_GUARD_FAILS = {
     "recs_on_twin": fork(recs_via_prediction=(via(match_id=OTHER),)),
     "twin_finished": fork(twins=()),  # a twin that is not finished is not among the facts
     "twin_pair": fork(twins=()),  # nor is a row for another pairing
+    "twin_window": fork(twins=()),  # nor a finished row outside the twin window
 }
 SIGNATURE_FIELDS = {
     "match_date": dict(match_date=T0 + timedelta(minutes=1)),
@@ -747,15 +1060,70 @@ def test_the_selection_guards_are_the_candidate_querys_own_predicates():
     assert "l.sport = 'mma'" in msc.CANDIDATES_SQL and "l.sport = 'mma'" in dict(msc.DELETE_GUARDS)["sport"]
     floor = "m.match_date < %(as_of)s::timestamptz - (%(stale)s || ' hours')::interval"
     assert floor in msc.CANDIDATES_SQL and dict(msc.DELETE_GUARDS)["floor"] == floor == dict(msc.RETIRE_GUARDS)["floor"]
-    assert "m.status <> 'finished'" in msc.CANDIDATES_SQL
+    # NULL-safe: a row with no status (the CHECK lets NULL through) is read and reported, not skipped
+    assert "m.status IS DISTINCT FROM 'finished'" in msc.CANDIDATES_SQL and "<>" not in msc.CANDIDATES_SQL
     assert "now()" not in msc.CANDIDATES_SQL.lower()  # staleness is measured from as_of, in every statement
+    window = "(%(window)s || ' hours')::interval"  # the twin window, in the facts and in the RETIRE's own guard
+    assert f"t.match_date >= c.match_date - {window}" in msc.TWINS_SQL
+    assert f"t.match_date <= c.match_date + {window}" in msc.TWINS_SQL
+    assert (
+        f"t.match_date >= m.match_date - {window} AND t.match_date <= m.match_date + {window}"
+        in dict(msc.RETIRE_GUARDS)["twin_window"]
+    )
 
 
-def test_every_guard_is_in_its_statement_and_only_matches_is_ever_written():
-    for name, predicate in msc.DELETE_GUARDS:
-        assert f"AND {predicate}" in msc.DELETE_SQL, name
-    for name, predicate in msc.RETIRE_GUARDS:
-        assert f"AND {predicate}" in msc.RETIRE_SQL, name
+def test_the_facts_that_hold_a_row_are_null_safe():
+    # status and the two fighter ids of a matches row are nullable. `<>` and `NOT (a AND b)` are NULL for such a
+    # row, which a WHERE reads as false: the row that should HOLD a candidate would vanish from its facts.
+    for statement in (msc.PAIR_ROWS_SQL, msc.OTHER_BOUTS_SQL):
+        assert "o.status IS DISTINCT FROM 'cancelled'" in statement and "<> 'cancelled'" not in statement
+    assert "AND NOT COALESCE(o.home_team_id IN (c.home_team_id, c.away_team_id)" in msc.OTHER_BOUTS_SQL
+    assert "LEFT JOIN teams opp" in msc.OTHER_BOUTS_SQL  # an opponent with no fighter row comes back as NULL
+
+
+def test_the_guards_of_each_statement_by_name_and_only_matches_is_ever_written():
+    # A literal list: adding or dropping a guard is a deliberate edit here, in the *_GUARD_FAILS tables above and
+    # in the per-guard Postgres cases (which are what show each guard works; the statements are BUILT from these
+    # tuples, so asserting that the text contains them would prove nothing).
+    assert [name for name, _sql in msc.DELETE_GUARDS] == [
+        "sport",
+        "status",
+        "proof_source",
+        "proof_status",
+        "no_orphan_label",
+        "no_espn_id",
+        "match_date",
+        "home",
+        "away",
+        "updated_at",
+        "floor",
+        "no_rec_by_match",
+        "no_history_by_match",
+        "no_rec_via_prediction",
+    ]
+    assert [name for name, _sql in msc.RETIRE_GUARDS] == [
+        "sport",
+        "status",
+        "status_allowed",
+        "match_date",
+        "home",
+        "away",
+        "updated_at",
+        "floor",
+        "no_orphan_label",
+        "no_espn_id",
+        "no_rec_by_match",
+        "no_history_by_match",
+        "pinned",
+        "no_open_rec",
+        "recs_on_twin",
+        "twin_finished",
+        "twin_kickoff",
+        "twin_pair",
+        "twin_window",
+    ]
+    assert msc.DELETE_SQL == msc.delete_sql() and msc.RETIRE_SQL == msc.retire_sql()
+    assert msc.DELETE_SQL.count("\n       AND ") == 14 and msc.RETIRE_SQL.count("\n       AND ") == 19
     assert msc.DELETE_SQL.strip().startswith("DELETE FROM matches m") and "RETURNING m.id" in msc.DELETE_SQL
     assert msc.RETIRE_SQL.strip().startswith("UPDATE matches m") and "RETURNING m.id" in msc.RETIRE_SQL
     statements = [v for k, v in vars(msc).items() if k.endswith("_SQL") and isinstance(v, str)]
@@ -780,6 +1148,8 @@ def test_retire_params_carry_the_label_and_the_observed_values():
     assert params["note"] == "mma_stale_bout_cleanup 2026-11-28: duplicate of the finished bout"
     assert (params["status"], params["match_date"], params["home"], params["away"]) == ("scheduled", T0, HOME, AWAY)
     assert params["updated_at"] == p.facts.updated_at and (params["as_of"], params["stale"]) == (as_of, "96")
+    assert params["window"] == "72" and msc.retire_params(p, as_of, 96, 24)["window"] == "24"  # the run's own window
+    assert set(re.findall(r"%\((\w+)\)s", msc.RETIRE_SQL)) == set(params)  # every placeholder, and nothing spare
     gone = replace(p, decision=msc.Decision("RETIRE", "pinned_duplicate", OTHER))
     with pytest.raises(msc.GuardError, match="which the facts do not hold"):
         msc.retire_params(gone, as_of, 96)
@@ -986,15 +1356,21 @@ def test_the_page_for_anomalies_lists_them_newest_first_with_what_to_do():
     lines = text.splitlines()
     assert lines[0] == "mma_stale_bout_cleanup exit 3 (dry run): anomalies held"
     assert lines[1] == "PLAN delete=1 retire=0 keep=0 acked=0 wait=0 anomaly=2"
+    # prod's Brady v Bonfim: a 01:00Z kickoff on ESPN's 2026-11-07 card. The page names the days to backfill;
+    # read literally, "--dates <date>" beside this kickoff sent the operator to 11-08, a day with no card.
     assert lines[2] == (
         "- a3c2eb51 Sean Brady v Gabriel Bonfim 2026-11-08T01:00Z redrawn_unproven, held 16 days: "
-        + msc.REMEDIES["redrawn_unproven"]
+        "backfill that card: backfill_results.py --sport mma --dates 2026-11-07,2026-11-08 (dry run, then --apply "
+        "--expect-plan); a plan with results=0 read no card (the wrong days) and says nothing about the row; after "
+        "an apply run compute_features_mma.py --all-finished --force; if the card was read and the row does not "
+        "change, review, then add it to the ack list"
     )
     assert lines[3] == (
         "- d183aa98 Tabatha Ricci v Fatima Kline 2026-07-18T21:00Z scheduled_no_result, held 128 days: "
-        + msc.REMEDIES["scheduled_no_result"]
+        + msc.REMEDIES["scheduled_no_result"].replace("<dates>", "2026-07-17,2026-07-18")
     )
     assert len(lines) == 4  # the delete is not a line: only what a person must look at
+    assert all(line.split(": ", 1)[1] == msc.remedy(p) for line, p in zip(lines[2:], _anomalies()[:2]))
 
 
 def test_held_days_counts_from_kickoff_plus_the_floor():
@@ -1074,6 +1450,27 @@ def test_send_plain_text_reports_a_failed_send_at_error_without_the_token(caplog
     assert "123:secret" not in caplog.text and "bot<token>/sendMessage" in caplog.text
 
 
+def test_send_plain_text_takes_an_http_error_answer_for_a_failed_send(caplog):
+    """sendMessage answering 400 (a bad chat id), 401 (a bad token) or 429 is not an exception from
+    requests.post: only raise_for_status turns the answer into one. Without that call a page Telegram refused
+    would be reported as sent, with nothing in the log."""
+    tn = msc.telegram_notify
+
+    class Boom(Exception):
+        pass
+
+    with patch.dict("os.environ", ENV_ON, clear=False), patch.object(tn, "requests") as req:
+        req.RequestException = Boom
+        req.post.return_value.raise_for_status.side_effect = Boom(
+            "400 Client Error: Bad Request for url: https://api.telegram.org/bot123:secret/sendMessage"
+        )
+        with caplog.at_level(logging.WARNING):
+            assert tn.send_plain_text("exit 3") == tn.PLAIN_FAILED
+    assert req.post.call_count == 1 and req.post.return_value.raise_for_status.call_count == 1
+    assert [r.levelname for r in caplog.records] == ["ERROR"] and "400 Client Error" in caplog.text
+    assert "123:secret" not in caplog.text and "bot<token>/sendMessage" in caplog.text
+
+
 def test_notify_pages_once_for_a_non_zero_exit_and_never_raises(monkeypatch, caplog):
     sent = []
     monkeypatch.setattr(msc.telegram_notify, "send_plain_text", lambda text: sent.append(text) or "sent")
@@ -1117,6 +1514,40 @@ def test_main_exits_1_on_a_malformed_ack_list_before_it_connects(monkeypatch, tm
     assert len(sent) == 2 and all(
         s.startswith("mma_stale_bout_cleanup exit 1 (dry run): the ack list is unusable") for s in sent
     )
+
+
+def test_main_exits_1_and_pages_on_an_ack_list_in_another_encoding(monkeypatch, tmp_path, caplog):
+    """A list edited in a spreadsheet and saved as cp1252 (prod's stale rows include Yañez and Lorenço) used to
+    leave main() as an uncaught UnicodeDecodeError: a bare traceback, no refusal line and no page."""
+    sent = []
+    monkeypatch.setattr(msc.telegram_notify, "send_plain_text", lambda text: sent.append(text) or "sent")
+    monkeypatch.setattr(msc.psycopg2, "connect", lambda *a, **k: pytest.fail("connected with a bad ack list"))
+    bad = tmp_path / "acks.csv"
+    bad.write_bytes(f"match_id,reason,evidence\n{ROW},cancel_unproven,Adrian Yañez: reviewed\n".encode("cp1252"))
+    with caplog.at_level(logging.ERROR):
+        assert msc.main(["--database-url", "postgresql://x/y", "--ack-list", str(bad)]) == 1
+    assert len(sent) == 1 and sent[0].startswith("mma_stale_bout_cleanup exit 1 (dry run): the ack list is unusable: ")
+    assert "not a UTF-8 CSV file (UnicodeDecodeError" in sent[0]
+    assert "ERROR: the ack list is unusable" in caplog.text and "Traceback" not in caplog.text
+
+
+def test_main_exits_1_and_pages_when_the_database_cannot_be_reached(monkeypatch, tmp_path, caplog):
+    sent = []
+    monkeypatch.setattr(msc.telegram_notify, "send_plain_text", lambda text: sent.append(text) or "sent")
+    acks = tmp_path / "acks.csv"
+    acks.write_text("match_id,reason,evidence\n", encoding="utf-8")
+
+    def refused(*args, **kwargs):
+        raise msc.psycopg2.OperationalError('connection to server at "db" (10.0.0.5), port 5432 failed: refused\n')
+
+    monkeypatch.setattr(msc.psycopg2, "connect", refused)
+    with caplog.at_level(logging.ERROR):
+        assert msc.main(["--database-url", "postgresql://x/y", "--ack-list", str(acks), "--apply"]) == 1
+    assert sent == [
+        "mma_stale_bout_cleanup exit 1 (apply): cannot connect to the database: connection to server at "
+        '"db" (10.0.0.5), port 5432 failed: refused'
+    ]
+    assert "ERROR: cannot connect to the database" in caplog.text
 
 
 def test_main_exits_1_and_pages_when_the_run_itself_fails(monkeypatch, caplog):
