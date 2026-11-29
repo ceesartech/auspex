@@ -809,7 +809,7 @@ def insert_scheduled_match(
     """`season` labels an INSERTED row (an existing row keeps its label);
     None falls back to cfg.season_func. On the existing row of the triple a
     'finished' status stays, and so does a 'cancelled' one recorded on purpose
-    (an operator's, repair_fixture_orphans' orphan_of, a re-drawn slot's): the
+    (an operator's, a duplicate's orphan_of, a re-drawn slot's): the
     results path's rule (INSERT_FINISHED_MATCH_SQL), so the two paths never
     disagree about a cancel. Only ESPN's own cancel (ESPN_CANCELLED_SQL) and
     any other status go back to 'scheduled'. (A re-drawn MMA slot ESPN lists
@@ -827,7 +827,8 @@ def insert_scheduled_match(
 # ESPN cancels and abandons matches it later resumes, awards or replays under
 # the same id. A cancel recorded on purpose stays final — an operator's
 # (fix_unplayed_soccer_rows: no status_source), a duplicate's
-# (repair_fixture_orphans: metadata.orphan_of), a re-drawn tennis/MMA slot's
+# (metadata.orphan_of: repair_fixture_orphans, and for MMA the daily
+# mma_stale_bout_cleanup), a re-drawn tennis/MMA slot's
 # (_release_redrawn_slot: metadata.redrawn_espn_id) — and so does a row ESPN
 # only postponed before someone else cancelled it (espn_status
 # STATUS_POSTPONED). A bout ESPN dropped from a finished fight card
@@ -905,6 +906,24 @@ def espn_cancelled(status: str | None, metadata: dict | None) -> bool:
 #     the DROPPED_FROM_CARD stamp a dropped 'scheduled' row gets
 #     (cancel_dropped_bouts). The marker stays, so the upserts still never
 #     revive it; only a re-open does.
+#
+# KNOWN LIMIT, deferred on purpose and loud rather than silent. "At its slot"
+# is the release's own ordered pair and kickoff. A release has lost its ESPN
+# id, so _listed_reversed cannot turn a listing into the row's order, and
+# nothing heals onto a 'cancelled' row. Listed again in the OTHER fighter
+# order or at a MOVED kickoff — under a new competition id or under the same
+# one (ESPN drawing the slot back as it did on 2026-11-07, but with its
+# competitor array the other way round, which it reorders freely) — the
+# pairing therefore still forks a new row, which takes the listing and later
+# the result. The release stays 'cancelled' with its predictions ungraded and
+# is never stamped as dropped: cancel_dropped_bouts logs "a result missed its
+# row" at ERROR on every results sweep of the card, and the daily
+# mma_stale_bout_cleanup reports the row for a person (pair_row_nearby /
+# unpinned_duplicate). If ESPN flips the order back at result time, no row
+# takes the result: it is refused and counted (results_refused, exit 3). The
+# fix, when taken: resolve a lone release for the unordered pair inside the
+# card's window and write in its order.
+#
 # Tennis keeps today's behaviour, on purpose: its event is a tournament that
 # never proves a match absent, its re-draws are routine (a withdrawal, a
 # lucky loser) and it has had no review of what a re-open does to its rows.
@@ -982,16 +1001,22 @@ def insert_finished_match(
     inserted row, as in insert_scheduled_match.
 
     A 'cancelled' row is never touched (the same rule as promote_raw's
-    upsert) when that status was set on purpose, by an operator, by
-    repair_fixture_orphans or by _release_redrawn_slot: a deep results
+    upsert) when that status was set on purpose, by an operator, by a tool
+    that retired a duplicate (metadata.orphan_of: repair_fixture_orphans,
+    mma_stale_bout_cleanup) or by _release_redrawn_slot: a deep results
     backfill must not flip it to 'finished'. A cancel taken from ESPN's own
     scoreboard (ESPN_CANCELLED_SQL) is not final: an abandoned match ESPN
     later reports as final (resumed, awarded) gets its result. Returns 1 when
     a row was written and 0 when the existing row is a final 'cancelled' (the
     DO UPDATE's WHERE is false, so no row comes back). The caller reports
     that 0: a WARNING, and for a fight card an ERROR that is counted
-    (_record_result). A re-drawn MMA slot ESPN reports as fought does not get
-    here 'cancelled': _reconcile_match_row re-opened it first."""
+    (_record_result). A re-drawn MMA slot ESPN reports as fought at that slot
+    does not get here 'cancelled': _reconcile_match_row re-opened it first —
+    unless another row holds the competition's ESPN id and could not be put
+    at this slot (a fork in the other fighter order or at another kickoff, an
+    id ESPN re-used): the release is then not the row the competition
+    resolved to, it stays 'cancelled' and this returns 0 (the known limit in
+    the comment above REDRAW_RELEASE_SQL)."""
     ht_home, ht_away = halftime if halftime is not None else (None, None)
     cur.execute(
         INSERT_FINISHED_MATCH_SQL,
@@ -1511,7 +1536,19 @@ def _release_redrawn_slot(cur, cfg: SportConfig, espn_id, row: dict) -> bool:
 
 # The row a competition is about to be written to, read and locked until the
 # sweep commits (_reopen_redrawn_release).
-REDRAW_ROW_SQL = "SELECT status, metadata FROM matches WHERE id = %s FOR UPDATE"
+#
+# FOR NO KEY UPDATE, never FOR UPDATE. It is the lock the upsert that follows
+# takes on the row anyway (no key column changes), so the sweep's footprint on
+# an upcoming bout is what it was before this read existed, and it still
+# serialises the read with every other writer of the row: an UPDATE, a DELETE,
+# mma_stale_bout_cleanup's SELECT ... FOR UPDATE. FOR UPDATE would also
+# conflict with the FOR KEY SHARE lock every child-row insert takes on its
+# parent match (odds, odds_snapshots, predictions, features_cache), and this
+# read runs for every resolved bout of every 15-minute fixtures sweep:
+# fetch_live_odds writes a whole sport in one transaction, so the sweep would
+# wait on it, and the two meeting on two bouts in opposite order would
+# deadlock (one of them dies, its writes rolled back).
+REDRAW_ROW_SQL = "SELECT status, metadata FROM matches WHERE id = %s FOR NO KEY UPDATE"
 
 # What a re-open takes off the row: the release's marker, and whatever recorded
 # the cancel as ESPN's since (cancel_dropped_bouts' stamp, an older ESPN
@@ -2581,9 +2618,10 @@ _ESPN_STATUS_RECORDED_AS = {
 # The statuses each may replace. 'finished' is never touched (a result
 # stands). A 'cancelled' row is replaced only when ESPN's own status put it
 # there (espn_cancelled: a cancel ESPN turns into a postponement); one set on
-# purpose — by an operator (an awarded match), by repair_fixture_orphans or by
-# _release_redrawn_slot — stays final here (a status never re-opens a re-drawn
-# MMA slot; ESPN listing the pairing again does, _reopen_redrawn_release).
+# purpose — by an operator (an awarded match), on a duplicate retired by label
+# (repair_fixture_orphans, mma_stale_bout_cleanup) or by _release_redrawn_slot
+# — stays final here (a status never re-opens a re-drawn MMA slot; ESPN
+# listing the pairing again does, _reopen_redrawn_release).
 _STATUS_REPLACES = {"postponed": ("scheduled", "live"), "cancelled": ("scheduled", "live", "postponed")}
 
 # Stamped on the first postponement only (never overwritten): the kickoff
@@ -2875,7 +2913,10 @@ def _record_result(cur, cfg: SportConfig, league_id: str, comp: dict, event_cont
     A result for a row 'cancelled' on purpose is not written
     (insert_finished_match): a WARNING, and for a fight card (MMA) an ERROR
     that is counted (results_refused, exit 3). A re-drawn MMA slot ESPN now
-    reports as fought is not such a row: _reconcile_match_row re-opened it.
+    reports as fought at that slot is not such a row: _reconcile_match_row
+    re-opened it. One that a fork stands in front of still is (the fork
+    holds the competition's ESPN id, the release the slot ESPN lists): the
+    known limit in the comment above REDRAW_RELEASE_SQL.
 
     ESPN's postponed / cancelled / abandoned statuses go to
     _record_status_change instead (the existing row only)."""
@@ -3255,14 +3296,19 @@ def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dic
     A row of a finished card's window (its first to its last bout, +/-
     CARD_WINDOW_HOURS, kickoff past) is left alone when the sweep lists its
     ESPN competition id, or when its two fighters meet on the card (a
-    duplicate of a fought bout: repair_fixture_orphans / repair_stranded_recs
-    settle it from its twin). Otherwise it is cancelled when it carries an
-    ESPN id (ESPN no longer lists that competition anywhere in the sweep), or
-    — a row from before ESPN ids were stored — when neither fighter is on the
-    card at all. An unidentified row with one fighter on the card against
-    someone else is NOT cancelled: an opponent change and a fighter stored
-    under two names ('Zachary Reese' / 'Zach Reese') look the same, and only
-    the latter was fought. It is logged and left for repair_fixture_orphans.
+    duplicate of a fought bout: the daily scripts/mma_stale_bout_cleanup.py
+    retires a rec-pinned one by label and reports any other with its repair).
+    Otherwise it is cancelled when it carries an ESPN id (ESPN no longer lists
+    that competition anywhere in the sweep), or — a row from before ESPN ids
+    were stored — when neither fighter is on the card at all. An unidentified
+    row with one fighter on the card against someone else is NOT cancelled: an
+    opponent change and a fighter stored under two names ('Zachary Reese' /
+    'Zach Reese') look the same, and only the latter was fought. It is logged
+    and left 'scheduled' for a person: the daily clean-up reports it as an
+    anomaly (scheduled_no_result) once it is stale, and one fighter under two
+    rows is folded with scripts/merge_mma_fighters.py. Not for
+    repair_fixture_orphans: it cannot tell the two apart either and would
+    delete the row as 'no twin'.
     A card that proves nothing is skipped whole, for the cancel and the stamp
     alike (_card_sides): one of its competitions cannot be parsed, or did not
     resolve to two distinct team ids.
@@ -3312,8 +3358,9 @@ def cancel_dropped_bouts(cur, cfg: SportConfig, league_id: str, events: list[dic
             if not espn_id and pair & fighters:
                 logger.warning(
                     "%s row %s (%s v %s at %s) is not on finished card %s, but one of its fighters is, against "
-                    "someone else — an opponent change or one fighter under two names; left for "
-                    "repair_fixture_orphans",
+                    "someone else — an opponent change or one fighter under two names; left 'scheduled' for a "
+                    "person: the daily mma_stale_bout_cleanup reports it (scheduled_no_result) once it is stale, "
+                    "and one fighter under two rows is folded with merge_mma_fighters.py",
                     cfg.sport,
                     row["id"],
                     row["home_team_id"],

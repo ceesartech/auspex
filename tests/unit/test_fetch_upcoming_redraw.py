@@ -43,7 +43,7 @@ def _flat(sql: str) -> str:
 
 
 class Cursor(_ident.FakeCursor):
-    """The identity tests' fake `matches` table, plus the two statements of the re-open: the row read FOR UPDATE and
+    """The identity tests' fake `matches` table, plus the two statements of the re-open: the locking row read and
     the guarded UPDATE, which honours the release predicate as the real one does."""
 
     def execute(self, sql, params=None):
@@ -165,6 +165,21 @@ class TestRedrawRelease:
         for predicate in ("m.league_id = %s", "m.match_date BETWEEN %s AND %s", "m.match_date < NOW()"):
             assert predicate in fu.UNPROVEN_REDRAWS_SQL and predicate in fu.DROPPED_CANDIDATES_SQL
 
+    def test_both_candidate_reads_are_one_league_one_window_kickoff_past(self):
+        """The whole WHERE of each read, in order, so nothing can sit between the predicates: a substring check
+        also passes "(m.league_id = %s OR TRUE)". The writes these reads feed carry no league predicate of their
+        own; what a lost one does to another league's rows is shown against a real Postgres
+        (test_fetch_upcoming_redraw_pg.py: a finished UFC card never stamps / cancels another league's row)."""
+        assert _flat(fu.DROPPED_CANDIDATES_SQL).endswith(
+            "FROM matches m WHERE m.league_id = %s AND m.status = 'scheduled' AND m.match_date BETWEEN %s AND %s "
+            "AND m.match_date < NOW() ORDER BY m.match_date, m.id"
+        )
+        assert _flat(fu.UNPROVEN_REDRAWS_SQL).endswith(
+            "FROM matches m WHERE m.league_id = %s AND m.match_date BETWEEN %s AND %s AND m.match_date < NOW() AND "
+            + fu.REDRAW_RELEASE_SQL.format(t="m")
+            + f" AND m.metadata->>'espn_status' IS DISTINCT FROM '{fu.DROPPED_FROM_CARD}' ORDER BY m.match_date, m.id"
+        )
+
     def test_the_statements_every_sport_shares_do_not_know_the_fix(self):
         shared = (
             fu.ESPN_CANCELLED_SQL,
@@ -225,7 +240,7 @@ class TestReopenInsideReconcile:
         assert len(said) == 1 and "401928114" in said[0] and "401933235" in said[0]
 
     def test_the_row_is_read_and_locked_after_it_was_put_at_the_slot(self):
-        # Resolved by its ESPN id two hours off ESPN's kickoff: moved first, then read FOR UPDATE, then re-opened.
+        # Resolved by its ESPN id two hours off ESPN's kickoff: moved first, then read and locked, then re-opened.
         release = _row("release", KICKOFF - timedelta(hours=2), status="cancelled", espn="401", metadata=dict(REDRAWN))
         cur = Cursor([release], sport="mma")
         assert fu._reconcile_match_row(cur, MMA, "401", HOME, AWAY, KICKOFF) is True
@@ -234,7 +249,13 @@ class TestReopenInsideReconcile:
         moved = next(i for i, sql in enumerate(order) if sql.startswith("UPDATE matches SET match_date"))
         assert order.index(_flat(fu.REDRAW_ROW_SQL)) > moved
         assert order[-2:] == [_flat(fu.REDRAW_ROW_SQL), _flat(fu.REOPEN_REDRAW_SQL)]
-        assert fu.REDRAW_ROW_SQL.rstrip().endswith("FOR UPDATE")
+
+    def test_the_row_lock_is_the_one_a_child_row_insert_does_not_wait_on(self):
+        """FOR NO KEY UPDATE: what an UPDATE of the row takes anyway. FOR UPDATE would make every 15-minute
+        fixtures sweep wait on (and deadlock with) the odds job's inserts, whose FOR KEY SHARE on the parent match
+        it conflicts with. What the lock blocks and lets through is shown against a real Postgres
+        (test_fetch_upcoming_redraw_pg.py, TestTheRowLock)."""
+        assert fu.REDRAW_ROW_SQL == "SELECT status, metadata FROM matches WHERE id = %s FOR NO KEY UPDATE"
 
     @pytest.mark.parametrize(
         "status, metadata",
@@ -334,6 +355,11 @@ class TestRefusedResult:
 
         cases = [
             ({"orphan_of": "twin-9"}, "a duplicate retired by label (metadata.orphan_of twin-9)"),
+            # A duplicate that was a re-drawn slot first is a duplicate: its twin is the repair, not a fork.
+            (
+                {"redrawn_espn_id": "401", "orphan_of": "twin-9"},
+                "a duplicate retired by label (metadata.orphan_of twin-9)",
+            ),
             ({"redrawn_espn_id": "401"}, "a re-drawn slot of ESPN 401 that was not re-opened"),
             ({}, "cancelled by hand"),
         ]
