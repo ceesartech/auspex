@@ -3215,6 +3215,10 @@ def test_main_runs_the_dry_run_then_the_apply_and_pages_only_on_a_non_zero_exit(
 
     assert msc.main(argv) == 3 and w.match(d) is not None  # the DAG's report-only command: nothing written
     assert len(sent) == 1 and "scheduled_no_result, held 6 days: backfill that card" in sent[0]
+    # the page names the days to backfill, both sides of the UTC midnight the card may straddle: no placeholder
+    days = f"{CARD - timedelta(days=1):%Y-%m-%d},{CARD:%Y-%m-%d}"
+    assert f"backfill_results.py --sport mma --dates {days} (dry run, then --apply --expect-plan)" in sent[0]
+    assert "<date" not in sent[0] and "<twin>" not in sent[0]
     assert sent[0].startswith(
         "mma_stale_bout_cleanup exit 3 (dry run): anomalies held\n"
         "PLAN delete=1 retire=0 keep=0 acked=0 wait=0 anomaly=1\n"
