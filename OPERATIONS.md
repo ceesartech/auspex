@@ -587,24 +587,42 @@ page carries the same sentence). What the sentences rely on:
 lines are comments; UTF-8 — a file saved in another encoding stops the run).
 An ANOMALY a person has reviewed and decided to leave as it is goes here, with
 the reason exactly as the ROW line prints it and what was checked. `scripts/`
-is bind-mounted, so the commit takes effect with the next run: the row is then
-`KEEP acked` and no longer exits 3. A row that later classifies otherwise is
-reported again and its ack is logged as `STALE ACK …` (WARNING) until it is
-removed from the file. `open_rec` can never be listed, and a malformed file
-stops the run (exit 1) before it reads the database.
+is bind-mounted, but the commit takes effect only with the first run after it
+is deployed: the VM pulls only once CI is green. Check that it has landed
+before you rely on it: `grep <match id>
+/opt/auspex/scripts/data/mma_stale_bout_acks.csv` on the VM, or a hand dry run
+(above) that prints the row as `KEEP acked`. The row is then `KEEP acked` and
+no longer exits 3. A row that later classifies otherwise is reported again and
+its ack is logged as `STALE ACK …` (WARNING) until its line is corrected or
+removed. `open_rec` can never be listed, and a malformed file stops the run
+(exit 1) before it reads the database. CI loads the committed file the way the
+daily run does, so a malformed list fails CI and never deploys; a list with
+rows is fine.
 
 The same list **holds a write**: a row the tool plans to DELETE or RETIRE that
 a person wants kept is listed under the reason its ROW line prints
 (`dropped_from_card` or `pinned_duplicate`) and is `KEEP acked` from the next
 run on. That is what keeps a row whose delete or label was reversed by hand
-(below). The list can only stop a write or a page; nothing in it causes a write.
+(below). **A listed row is never written, whatever reason it is listed
+under**: a row the tool would write that is listed under another reason is
+`ANOMALY ack_mismatch` (exit 3, and a page, every day), and its remedy names
+the reason to list it under: correct the line to keep the row, or remove it
+to let the write go ahead. The same happens to an acknowledged anomaly that
+later turns into a write (ESPN's proof lands on a row acked as
+`redrawn_unproven`, say): it is held and reported until its line is corrected
+or removed. The list never makes the tool write a row it would not write on
+its own, but a held write does not count toward a cap (next section).
 
 ### Over a cap
 
 Caps: 6 deletes per card (`metadata.dropped_from_event`: a card emptied by an
 upstream fault trips it, a backlog across cards does not), 20 deletes and 8
-retires per run. Over any, nothing of either kind is written. After reviewing
-the plan, run once by hand with the cap raised to the reviewed counts:
+retires per run. Over any, nothing of either kind is written. **A held row
+does not count toward a cap**: hold rows of an over-cap plan (the ack list,
+above) and what is left, once within the caps, is written by the next
+scheduled apply, with no hand run and no page. So review the whole plan before
+holding any of it (or pause the DAG until you have). After reviewing the plan,
+run once by hand with the cap raised to the reviewed counts:
 
 ```bash
 docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanup.py     # the plan
@@ -665,8 +683,11 @@ verified backup and operator approval, as any other:
    metadata = metadata - 'orphan_of' - 'orphan_note' WHERE id = '<id>'`.
 4. **To keep the row**, add it to the ack list (above) under the reason the run
    wrote it for — `dropped_from_card` for a reversed DELETE, `pinned_duplicate`
-   for a reversed RETIRE — with the evidence, and commit that before unpausing.
-   Without the ack the reversal lasts until the next run.
+   for a reversed RETIRE, with the evidence; commit that, and see the row in
+   the VM's copy of the file (above), before unpausing. Without the ack the
+   reversal lasts until the next run. Listed under another reason the row is
+   still never written, but it is `ANOMALY ack_mismatch` (exit 3) until the
+   reason is corrected.
 
 The dump the run accepted (the `BACKUP ok` line names it) holds each written
 `matches` row as it was. A child row (a prediction, a price, a feature row)

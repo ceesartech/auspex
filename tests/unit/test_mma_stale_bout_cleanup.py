@@ -734,12 +734,26 @@ def _acks(tmp_path, *rows, header="match_id,reason,evidence"):
     return p
 
 
-def test_the_committed_ack_list_is_a_header_and_comments_only():
+def _check_committed_ack_list(path):
+    """What CI holds the committed list to: the daily run can load it, and it keeps its comment block. It may hold
+    rows: OPERATIONS.md ("The ack list") has a person commit them, and deploy needs this suite green."""
+    acks = msc.load_acks(path)  # AckListError on anything the daily run would refuse (exit 1, every day)
+    assert any(ln.startswith("#") for ln in path.read_text(encoding="utf-8-sig").splitlines())
+    return acks
+
+
+def test_the_committed_ack_list_is_one_the_daily_run_accepts():
     path = SCRIPTS_DIR / "data" / "mma_stale_bout_acks.csv"
-    assert path == msc.ACK_LIST_PATH and msc.load_acks(path) == {}
-    lines = path.read_text(encoding="utf-8").splitlines()
-    assert [ln for ln in lines if not ln.startswith("#")] == ["match_id,reason,evidence"]
-    assert sum(ln.startswith("#") for ln in lines) >= 1
+    assert path == msc.ACK_LIST_PATH
+    _check_committed_ack_list(path)
+
+
+def test_the_committed_ack_list_may_hold_reviewed_rows(tmp_path):
+    # The first ack a person commits must not turn CI red: the same check, on the committed file plus one row.
+    p = tmp_path / "acks.csv"
+    committed = msc.ACK_LIST_PATH.read_text(encoding="utf-8-sig").rstrip("\n")
+    p.write_text(f"{committed}\n{HOME},cancel_unproven,ESPN lists it STATUS_CANCELED; reviewed\n", encoding="utf-8")
+    assert _check_committed_ack_list(p)[HOME].reason == "cancel_unproven"
 
 
 def test_load_acks_reads_reviewed_rows(tmp_path):
@@ -760,6 +774,7 @@ def test_load_acks_reads_reviewed_rows(tmp_path):
         ([f"{ROW},open_rec,seen"], None, "open_rec is never acked"),
         ([f"{ROW},cancel_unprovn,seen"], None, "is not an anomaly reason"),
         ([f"{ROW},rec_home,seen"], None, "is not an anomaly reason"),
+        ([f"{ROW},ack_mismatch,seen"], None, "is not an anomaly reason"),  # made by plan_rows, never listed
     ],
 )
 def test_a_malformed_ack_list_is_refused(tmp_path, rows, header, why):
@@ -822,9 +837,10 @@ def test_a_person_can_hold_a_write_through_the_ack_list_under_the_reason_the_row
     assert held.classified == msc.Decision("RETIRE", "pinned_duplicate", TWIN)
     assert held.decision == msc.Decision("KEEP", "acked", TWIN) and msc.apply_soak([held], T0) == [held]
 
-    # the hold is for the write it names, and for nothing else
+    # the hold is for the write it names, and for nothing else: listed under another reason, the row is still never
+    # written (held as ANOMALY ack_mismatch until the entry is corrected or removed)
     (other,) = msc.plan_rows([fork()], acks)  # listed as a delete, planned as a retire
-    assert other.decision == msc.Decision("RETIRE", "pinned_duplicate", TWIN)
+    assert other.decision == msc.Decision("ANOMALY", "ack_mismatch", TWIN) and msc.writes_of([other]) == []
     assert "now classifies RETIRE pinned_duplicate" in msc.stale_acks([other], acks)[0]
     (kept,) = msc.plan_rows([facts(recs_by_match=("void",))], acks)
     assert kept.decision == msc.Decision("KEEP", "rec_home") and len(msc.stale_acks([kept], acks)) == 1
@@ -838,10 +854,15 @@ def test_an_ack_holds_only_the_anomaly_it_names():
     assert p.decision == msc.Decision("KEEP", "acked") and p.classified.reason == "redrawn_unproven"
     assert msc.summarize([p]) == {"delete": 0, "retire": 0, "keep": 0, "acked": 1, "wait": 0, "anomaly": 0}
     assert msc.stale_acks([p], ack) == []
-    # the same id, another class: reported again, and the ack is called stale
+    # the same id, another class: reported again, and the ack is called stale; a listed row this run would write is
+    # never written: held as ANOMALY ack_mismatch
     for other in (facts(metadata={}), facts(), fork(), facts(recs_by_match=("void",))):
         (q,) = msc.plan_rows([other], ack)
-        assert q.decision == q.classified == msc.classify(other)
+        assert q.classified == msc.classify(other)
+        if q.classified.action in msc.WRITE_ACTIONS:
+            assert q.decision == msc.Decision("ANOMALY", "ack_mismatch", q.classified.twin_id)
+        else:
+            assert q.decision == q.classified
         (sentence,) = msc.stale_acks([q], ack)
         assert ROW in sentence and "redrawn_unproven" in sentence and q.classified.reason in sentence
 
@@ -850,6 +871,28 @@ def test_an_open_rec_is_never_acked_whatever_the_list_says():
     row = facts(recs_by_match=("pending",))
     (p,) = msc.plan_rows([row], {ROW: msc.Ack(ROW, "open_rec", "typed past load_acks")})
     assert p.decision == msc.Decision("ANOMALY", "open_rec")
+
+
+@pytest.mark.parametrize("listed", ["pinned_duplicate", "cancel_unproven", "redrawn_unproven", "no_updated_at"])
+def test_a_listed_row_is_never_written_whatever_reason_it_is_listed_under(listed):
+    acks = {ROW: msc.Ack(ROW, listed, "restored from the archive on 11-29: keep; reviewed")}
+    (p,) = msc.plan_rows([facts()], acks)
+    assert p.classified == msc.Decision("DELETE", "dropped_from_card")
+    assert p.decision == msc.Decision("ANOMALY", "ack_mismatch") and msc.writes_of([p]) == []
+    assert msc.summarize([p])["anomaly"] == 1 and msc.check_caps([p], 0, 0, 0) == []
+    sentence = msc.remedy(p)
+    assert "DELETE (dropped_from_card)" in sentence
+    assert "correct its reason in the ack list to dropped_from_card" in sentence
+    assert msc.row_line(p).endswith("cancelled -> ANOMALY ack_mismatch")
+    assert len(msc.stale_acks([p], acks)) == 1  # and the WARNING still names the listed reason
+
+    retire = {ROW: msc.Ack(ROW, "dropped_from_card", "un-retired by hand on 11-29; reviewed")}
+    (q,) = msc.plan_rows([fork()], retire)
+    assert q.classified == msc.Decision("RETIRE", "pinned_duplicate", TWIN)
+    assert q.decision == msc.Decision("ANOMALY", "ack_mismatch", TWIN) and msc.writes_of([q]) == []
+    assert "correct its reason in the ack list to pinned_duplicate" in msc.remedy(q)
+    # the mismatch is the list's own doing: it is not a reason a row can be listed under
+    assert "ack_mismatch" not in msc.REMEDIES and "ack_mismatch" not in msc.HOLDABLE_WRITES
 
 
 def test_an_ack_for_a_row_that_is_gone_is_stale():
@@ -935,6 +978,30 @@ def test_held_rows_never_count_towards_a_cap():
     assert msc.check_caps(waiting, 6, 20, 8) == []
 
 
+def test_a_held_write_leaves_the_caps_count_and_every_text_about_the_list_says_so():
+    held, *rest = _dropped(7, 1)
+    acks = {held.id: msc.Ack(held.id, "dropped_from_card", "reviewed: keep")}
+    caps = dict(max_deletes_per_card=6, max_deletes=20, max_retires=8)
+    assert msc.check_caps(msc.plan_rows([held, *rest], {}), **caps) == [
+        "7 deletes on card 1 is over --max-deletes-per-card 6"
+    ]
+    plan = msc.plan_rows([held, *rest], acks)  # one row held: the plan is within the cap, the other six are written
+    assert msc.check_caps(plan, **caps) == [] and len(msc.writes_of(plan, "DELETE")) == 6
+    # held under another reason (ANOMALY ack_mismatch): out of the count just the same
+    wrong = msc.plan_rows([held, *rest], {held.id: msc.Ack(held.id, "cancel_unproven", "reviewed: keep")})
+    assert msc.check_caps(wrong, **caps) == [] and len(msc.writes_of(wrong, "DELETE")) == 6
+    # so no text may say the list cannot cause a write; each says what a hold does to the caps instead
+    texts = {
+        "plan_rows.__doc__": msc.plan_rows.__doc__,
+        "the ack list's header": msc.ACK_LIST_PATH.read_text(encoding="utf-8"),
+        "OPERATIONS.md": (REPO / "OPERATIONS.md").read_text(encoding="utf-8"),
+    }
+    for where, text in texts.items():
+        flat = " ".join(text.split())
+        assert "never cause a write" not in flat and "nothing in it causes a write" not in flat, where
+        assert "does not count toward" in flat, where
+
+
 # --- exit codes and the plan line -----------------------------------------------------------------------------------
 
 
@@ -956,13 +1023,17 @@ def test_plan_line_has_a_fixed_shape():
 
 
 def test_row_lines():
-    (d, r, a) = msc.plan_rows([facts(), fork(), facts(metadata={})], {ROW: msc.Ack(ROW, "cancel_unproven", "seen")})
+    ack = {ROW: msc.Ack(ROW, "cancel_unproven", "seen")}
+    (d, r) = msc.plan_rows([facts(), fork()], {})
+    (a,) = msc.plan_rows([facts(metadata={})], ack)
     assert (
         msc.row_line(d)
         == f"ROW {ROW} Gabriel Lorenço v Alvin Hines 2026-11-07T22:00Z cancelled -> DELETE dropped_from_card"
     )
     assert msc.row_line(r).endswith(f"scheduled -> RETIRE pinned_duplicate twin={TWIN}")
     assert msc.row_line(a).endswith("cancelled -> KEEP acked (cancel_unproven)")
+    (m,) = msc.plan_rows([facts()], ack)  # the same delete, listed under another reason: never written
+    assert msc.row_line(m).endswith("cancelled -> ANOMALY ack_mismatch")
 
 
 def test_anomalies_are_logged_at_error_with_their_remedy_and_prices_left_behind_at_warning(caplog):

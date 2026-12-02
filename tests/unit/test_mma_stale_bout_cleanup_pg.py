@@ -656,7 +656,7 @@ def test_an_acked_anomaly_is_kept_and_a_stale_ack_is_only_a_warning(w, caplog):
     assert "-> KEEP acked (redrawn_unproven)" in caplog.text
     warnings = tool_log(caplog)
     assert warnings == [
-        f"STALE ACK {gone} (cancel_unproven) is no longer a stale MMA row — remove it from the ack list"
+        f"STALE ACK {gone} (cancel_unproven) is no longer a stale MMA row: correct or remove its line in the ack list"
     ]
 
     # the row changes class: it is reported again, and its ack is called stale
@@ -2255,6 +2255,66 @@ def test_a_reversed_run_is_planned_again_unless_its_rows_are_held_on_the_ack_lis
     # without the hold the next apply undoes the reversal: why the section says to pause the DAG first
     undone = w.run(apply=True)
     assert undone.deleted == 1 and w.match(d) is None and decision(undone, k["fork"]) == ("WAIT", "backup_soak")
+
+
+def test_a_reversed_delete_listed_under_the_wrong_reason_is_held_and_reported_not_deleted_again(w, caplog, monkeypatch):
+    """A listed row is never written, whatever reason it is listed under: under a reason that is not its write's
+    own it is ANOMALY ack_mismatch (exit 3), naming the reason to list it under."""
+    (d,) = w.drop(("Al", "Bo", "111"))
+    w.prediction(d)
+    k = w.fork()
+    out = w.run(apply=True)
+    assert out.code == 0 and (out.deleted, out.retired) == (1, 1) and w.match(d) is None
+    _reverse(w, out.archive)
+    w.age(k["fork"])  # the un-retired row, a night later: past the soak
+    state = w.fingerprint()
+
+    acks = {
+        d: msc.Ack(d, "cancel_unproven", "restored from the archive on 11-29: keep; reviewed"),
+        k["fork"]: msc.Ack(k["fork"], "dropped_from_card", "un-retired on 11-29: keep; reviewed"),
+    }
+    sent = []
+    monkeypatch.setattr(msc.telegram_notify, "send_plain_text", lambda text: sent.append(text) or "sent")
+    with caplog.at_level(logging.INFO, logger=LOG):
+        held = w.run(apply=True, acks=acks)
+    msc.notify(held, True, 96)
+    assert held.code == 3 and (held.deleted, held.retired) == (0, 0)
+    assert counts(held) == plan(anomaly=2)
+    assert w.fingerprint() == state and w.archives() == [out.archive.name]  # nothing written, no second archive
+    assert decision(held, d) == ("ANOMALY", "ack_mismatch")
+    assert decision(held, k["fork"]) == ("ANOMALY", "ack_mismatch")
+    errors = tool_log(caplog, logging.ERROR)
+    assert any(f"ROW {d}" in e and "correct its reason in the ack list to dropped_from_card" in e for e in errors)
+    assert any(f"ROW {k['fork']}" in e and "to pinned_duplicate" in e for e in errors)
+    assert len(sent) == 1 and d[:8] in sent[0] and k["fork"][:8] in sent[0] and "ack_mismatch" in sent[0]
+
+    # corrected to the reason the ROW line prints: held quietly
+    fixed = {
+        d: msc.Ack(d, "dropped_from_card", "restored from the archive on 11-29: keep; reviewed"),
+        k["fork"]: msc.Ack(k["fork"], "pinned_duplicate", "un-retired on 11-29: keep; reviewed"),
+    }
+    ok = w.run(apply=True, acks=fixed)
+    assert ok.code == 0 and counts(ok) == plan(acked=2) and w.fingerprint() == state
+    # removed from the list: the write goes ahead, as before
+    gone = w.run(apply=True)
+    assert gone.code == 0 and (gone.deleted, gone.retired) == (1, 1) and w.match(d) is None
+
+
+def test_a_row_held_by_a_mismatched_ack_stays_out_of_the_write_the_lock_re_plans(w, caplog):
+    # The write transaction re-plans under the lock with the same ack list: the mismatched row must be held there
+    # too, or the plan and the re-plan differ (drift, exit 1) and the other write never lands.
+    held, other = w.drop(("Al", "Bo", "111"), ("Ed", "Fy", "112"))
+    acks = {held: msc.Ack(held, "redrawn_unproven", "the 11-07 slot; reviewed")}
+    with caplog.at_level(logging.INFO, logger=LOG):
+        out = w.run(apply=True, acks=acks)
+    assert out.code == 3 and (out.deleted, out.retired) == (1, 0)
+    assert decision(out, held) == ("ANOMALY", "ack_mismatch") and decision(out, other) == (
+        "DELETE",
+        "dropped_from_card",
+    )
+    assert w.match(held) is not None and w.match(other) is None
+    assert [line["row"]["id"] for line in read_archive(out.archive) if line["table"] == "matches"] == [other]
+    assert "changed since plan" not in caplog.text and "ROLLED BACK" not in caplog.text
 
 
 def test_a_reference_that_does_not_cascade_stops_the_delete_before_any_write(w, caplog):

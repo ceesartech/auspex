@@ -53,9 +53,15 @@ Columns match_id, reason, evidence; '#' lines are comments; every field filled;
 UTF-8. An ANOMALY whose reason equals the listed reason becomes KEEP acked. So
 does a planned WRITE listed under its own reason (dropped_from_card for a
 DELETE, pinned_duplicate for a RETIRE): that is how a person holds a row this
-tool would write, e.g. one whose delete or label was reversed by hand. A row
-that classifies otherwise is never acked (a stale ack is logged at WARNING),
-and open_rec can never be listed. A missing or malformed list is exit 1.
+tool would write, e.g. one whose delete or label was reversed by hand. A
+listed row is never written, whatever reason it is listed under: a planned
+write listed under any other reason is ANOMALY ack_mismatch (exit 3), whose
+remedy names the reason to list it under (removing the line lets the write go
+ahead). Any other row that classifies otherwise is never acked (a stale ack is
+logged at WARNING), and open_rec can never be listed. The list never makes the
+tool write a row it would not write on its own, but a held write does not
+count toward the caps: holding rows of an over-cap plan lets the rest be
+written. A missing or malformed list is exit 1.
 
 PRECONDITIONS AND SHAPE OF --apply
 ----------------------------------
@@ -127,8 +133,9 @@ REVERSAL: pause the DAG first (an unchanged row is planned again the next
 morning); re-insert the archived rows in the archive's order (matches first,
 then the tables below it); a RETIRE is reversed by removing the two metadata
 keys and restoring the archived status; then list the row in the ack list
-under dropped_from_card / pinned_duplicate to keep it. OPERATIONS.md, "MMA
-stale bouts".
+under dropped_from_card / pinned_duplicate to keep it (listed under another
+reason it is still never written, but it is ANOMALY ack_mismatch, exit 3,
+until the reason is corrected). OPERATIONS.md, "MMA stale bouts".
 
 Usage (inside the api container; a dry run is the default):
     python /app/scripts/mma_stale_bout_cleanup.py
@@ -217,6 +224,7 @@ REASON_SOAK = "backup_soak"
 OPEN_REC = "open_rec"
 UNPINNED_DUPLICATE = "unpinned_duplicate"
 NO_UPDATED_AT = "no_updated_at"
+ACK_MISMATCH = "ack_mismatch"  # plan_rows only: a listed row this run would write under another reason
 
 # The writes a person can hold through the ack list, under the reason the ROW line prints -> the action it stops.
 HOLDABLE_WRITES = {REASON_DROPPED: DELETE, REASON_PINNED_DUPLICATE: RETIRE}
@@ -288,6 +296,15 @@ UNPINNED_NO_WINNER = (
     "its --sport mma dry run plans this row as delete_no_twin and moves nothing onto the twin; apply ONLY with "
     "--expect-rows listing exactly this row as delete_no_twin and --hold-list for every other planned row, or "
     f"{_ACK}"
+)
+
+
+# Not in REMEDIES (those are classify()'s reasons, and every one of them can be listed): this one is made by
+# plan_rows from the ack list itself, and load_acks refuses it as a reason.
+ACK_MISMATCH_REMEDY = (
+    "the row is on the ack list under another reason, and this run would <write> it: a listed row is never "
+    "written; to keep it, correct its reason in the ack list to <reason>; to let the write go ahead, remove it "
+    "from the ack list"
 )
 
 
@@ -573,6 +590,9 @@ def remedy(p: Planned) -> str:
     for) with the row's own values in place of <dates> (card_days) and <twin> (the finished twin's id)."""
     f, d = p.facts, p.decision
     twin, state = select_twin(f.twins, f.match_date)
+    if d.reason == ACK_MISMATCH:
+        c = p.classified
+        return ACK_MISMATCH_REMEDY.replace("<write>", f"{c.action} ({c.reason})").replace("<reason>", c.reason)
     if d.reason == OPEN_REC:
         text = open_rec_remedy(f)
     elif d.reason == UNPINNED_DUPLICATE and state == TWIN_OK and not _scored(twin):
@@ -634,15 +654,24 @@ def load_acks(path: Path) -> dict[str, Ack]:
 
 def plan_rows(facts: Iterable[Facts], acks: dict[str, Ack]) -> list[Planned]:
     """classify() every row, then the ack list: an ANOMALY whose reason is the listed one becomes KEEP acked, and
-    so does a DELETE or RETIRE listed under its own reason (a person holds the write: HOLDABLE_WRITES). The list
-    can only ever stop a write or a page, never cause a write. open_rec is never acked, whatever the list says."""
+    so does a DELETE or RETIRE listed under its own reason (a person holds the write: HOLDABLE_WRITES). A listed
+    row is never written: a DELETE or RETIRE listed under any other reason becomes ANOMALY ack_mismatch (its
+    remedy names the reason to list it under). The list never makes the tool write a row it would not write on
+    its own. A held write does not count toward the caps, though (check_caps counts the plan after the holds):
+    holding rows of an over-cap plan lets the rest be written. open_rec is never acked, whatever the list says."""
     out: list[Planned] = []
     for f in facts:
         d = classify(f)
         ack = acks.get(f.id)
         ackable = (d.action == ANOMALY and d.reason != OPEN_REC) or HOLDABLE_WRITES.get(d.reason) == d.action
-        acked = ackable and ack is not None and ack.reason == d.reason
-        out.append(Planned(f, d, Decision(KEEP, REASON_ACKED, d.twin_id) if acked else d))
+        decision = d
+        if ackable and ack is not None and ack.reason == d.reason:
+            decision = Decision(KEEP, REASON_ACKED, d.twin_id)
+        elif ack is not None and d.action in WRITE_ACTIONS:
+            # listed, under a reason that is not this write's own: the person listed the row to keep it, so the
+            # write is held and the mismatch is reported (exit 3) until the entry is corrected or removed
+            decision = Decision(ANOMALY, ACK_MISMATCH, d.twin_id)
+        out.append(Planned(f, d, decision))
     return out
 
 
@@ -1699,7 +1728,7 @@ def run(
         )
         log_plan(plan)
         for sentence in stale_acks(plan, acks):
-            logger.warning("STALE ACK %s — remove it from the ack list", sentence)
+            logger.warning("STALE ACK %s: correct or remove its line in the ack list", sentence)
         has_anomaly = bool(anomalies_of(plan))
         over = check_caps(plan, opts.max_deletes_per_card, opts.max_deletes, opts.max_retires)
         if over:
