@@ -1061,7 +1061,10 @@ class TestStamp:
     def test_a_future_dated_release_and_one_outside_the_window_are_not_stamped(self, cur):
         league, f = self._setup(cur)
         # ESPN cancels a whole card on the morning of the event: every competition is 'post' before any kickoff.
-        soon = NOW + timedelta(hours=2)
+        # Two hours ahead of the database's own clock, read in this transaction: the NOW() the candidate queries
+        # compare with (the import-time NOW would let a run that stalls two hours stamp this row).
+        cur.execute("SELECT now() AS now")
+        soon = cur.fetchone()["now"].astimezone(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=2)
         future = _row(cur, league, f["Al"], f["Bo"], soon, None, "cancelled", REDRAWN)
         late = CARD + timedelta(hours=fu.CARD_WINDOW_HOURS + 4)
         far = _row(cur, league, f["Al"], f["Fy"], late, None, "cancelled", REDRAWN)
