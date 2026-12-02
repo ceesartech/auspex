@@ -739,9 +739,9 @@ row that changed), but it costs a failed run.
 
 ### Known limits and the open follow-up
 
-- A re-drawn bout ESPN lists again under a new id in the other fighter order,
-  or at a moved kickoff, still forks a new row; the released row then shows up
-  here as `pair_row_nearby` or `unpinned_duplicate`.
+- A re-drawn bout ESPN lists again in the other fighter order or at a moved
+  kickoff, under the same id or a new one, still forks a new row; the released
+  row then shows up here as `pair_row_nearby` or `unpinned_duplicate`.
 - ESPN's own `STATUS_CANCELED` on a bout is not taken as delete proof
   (`cancel_unproven`): review, then ack. That holds with a rec filed on the
   row too: a cancelled bout that had a rec needs the ack just the same.

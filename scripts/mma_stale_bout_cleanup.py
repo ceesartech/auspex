@@ -116,9 +116,9 @@ On any non-zero exit one best-effort plain-text Telegram message is sent
 
 KNOWN LIMITS (loud, not silent)
 -------------------------------
-* A re-drawn bout ESPN lists again under a NEW id in the other fighter order or
-  at a moved kickoff still forks a new row; the released row then surfaces here
-  as ANOMALY pair_row_nearby / unpinned_duplicate.
+* A re-drawn bout ESPN lists again in the other fighter order or at a moved
+  kickoff, under the same id or a new one, still forks a new row; the released
+  row then surfaces here as ANOMALY pair_row_nearby / unpinned_duplicate.
 * ESPN's own STATUS_CANCELED on a bout is not accepted as delete proof
   (ANOMALY cancel_unproven; review, then ack).
 * A retired duplicate keeps its odds and snapshots (a WARNING names the two
