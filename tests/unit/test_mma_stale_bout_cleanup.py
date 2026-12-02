@@ -1043,6 +1043,14 @@ def test_a_held_write_leaves_the_caps_count_and_every_text_about_the_list_says_s
 # --- exit codes and the plan line -----------------------------------------------------------------------------------
 
 
+def test_the_runbook_names_the_exit_1_that_leaves_the_writes_committed():
+    # the behaviour: tests/unit/test_mma_stale_bout_cleanup_pg.py::
+    # test_a_committed_run_whose_archive_cannot_be_renamed_names_the_file_that_is_the_record
+    text = (REPO / "OPERATIONS.md").read_text(encoding="utf-8")
+    assert "committed, but the archive could not be renamed" in text
+    assert "Everything was rolled back. |" not in text
+
+
 def test_exit_code_precedence_is_1_then_2_then_4_then_3():
     assert (msc.EXIT_OK, msc.EXIT_ERROR, msc.EXIT_REFUSED, msc.EXIT_ANOMALY, msc.EXIT_BACKUP) == (0, 1, 2, 3, 4)
     for error in (False, True):

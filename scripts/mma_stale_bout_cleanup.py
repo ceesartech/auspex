@@ -94,7 +94,8 @@ PRECONDITIONS AND SHAPE OF --apply
    references a deleted id. Any failure rolls everything back (exit 1) and
    renames the archive *.rolledback.
 4. COMMIT, then the archive loses its .pending suffix. A *.pending file left
-   behind means the run died around the commit: check whether its rows exist.
+   behind means the run died around the commit (check whether its rows exist),
+   or that only the rename failed (the run committed, says so, and exits 1).
 
 The archive holds, per written row, the full matches row with action, reason,
 twin and price counts, and for every deleted row each row of every table the
@@ -106,7 +107,9 @@ EXIT CODES
 ----------
 0  done, or nothing to do.
 1  an error, drift since the plan, a busy row, or a refused guard or gate
-   (rolled back; if the error came from COMMIT itself the outcome is unknown).
+   (rolled back; if the error came from COMMIT itself the outcome is unknown,
+   and if it came from the archive's rename after COMMIT the writes are in: the
+   ERROR line and the page say so).
 2  over a cap, or an unusable request (a bad flag, --stale-after-hours < 96, a
    bad --as-of, no database url) — nothing written.
 3  anomalies present (the safe writes are committed).

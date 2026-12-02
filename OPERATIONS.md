@@ -466,8 +466,9 @@ Every other stale row is held and listed on every run: **KEEP** (expected for
 ever: a bout that would be deleted but for a rec filed on it — `rec_home`; a
 retired duplicate; an acknowledged row), **WAIT** (a write that waits for the
 next backup) or **ANOMALY** (a person must look; the ERROR line carries the
-remedy). It never touches a fighter (`teams`) row, a rec or a prediction, and
-it never takes a backup.
+remedy). It never touches a fighter (`teams`) row or a rec, never moves or
+rewrites a prediction (a DELETE takes the deleted row's own predictions with
+it, archived), and never takes a backup.
 
 A rec on a cancelled row does not make it a keeper by itself. The grader voids
 every open rec on a cancelled bout 72 h after kickoff, fought or not, so a
@@ -518,7 +519,7 @@ docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanu
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Done, or nothing to do | — |
-| 1 | An error; a row that changed between the plan and the lock, or was busy (`busy / changed since plan`); a plan that could not be read (`reading the plan failed`); a refused guard or after-state gate. Everything was rolled back. | Read the `ROLLED BACK — nothing committed: …` line. Busy / changed: nothing to do, the next run plans afresh. `reading the plan failed … lock timeout`: something held a table lock on `matches` (a migration, a VACUUM FULL, a wrapper's DDL) for more than 10 s; nothing to do once it is gone. A lost connection (`server closed the connection`, a `ROLLBACK itself failed` line): nothing was committed and the archive is renamed `.rolledback`. A gate or guard (`the after-state does not hold`, `rows that do not cascade reference the delete set`, `the foreign-key catalog is not one this tool was reviewed for`): a schema or a writer this tool does not know — do not force it; pause the DAG and review. `COMMIT failed … the outcome is unknown`: see the `.pending` archive below. An unusable ack list (`the ack list is unusable`): fix `scripts/data/mma_stale_bout_acks.csv`. |
+| 1 | An error; a row that changed between the plan and the lock, or was busy (`busy / changed since plan`); a plan that could not be read (`reading the plan failed`); a refused guard or after-state gate. Everything was rolled back, except in the two cases whose line says otherwise: `COMMIT failed … the outcome is unknown`, and `committed, but the archive could not be renamed` (the writes ARE in, with no `DONE` line). | Read the ERROR line (`ROLLED BACK … nothing committed: …`). Busy / changed: nothing to do, the next run plans afresh. `reading the plan failed … lock timeout`: something held a table lock on `matches` (a migration, a VACUUM FULL, a wrapper's DDL) for more than 10 s; nothing to do once it is gone. A lost connection (`server closed the connection`, a `ROLLBACK itself failed` line): nothing was committed and the archive is renamed `.rolledback`. A gate or guard (`the after-state does not hold`, `rows that do not cascade reference the delete set`, `the foreign-key catalog is not one this tool was reviewed for`): a schema or a writer this tool does not know: do not force it; pause the DAG and review. `COMMIT failed … the outcome is unknown`: see the `.pending` archive below. `committed, but the archive could not be renamed`: the run committed. The archive is the reversal record, under the `.pending` name the line gives or already under its final name: fix the backup directory (read-only, permissions) and drop the `.pending` suffix by hand. An unusable ack list (`the ack list is unusable`): fix `scripts/data/mma_stale_bout_acks.csv`. |
 | 2 | Over a cap (`OVER CAP …`), or an unusable request (`REFUSED (exit 2): …`: a mistyped flag, `--stale-after-hours` under 96, a bad `--as-of`, no database url). Nothing was written, not even the writes under the cap. | Over a cap: review the plan, then the one-off below. The DAG passes no flag but `--apply`, so an unusable request only comes from a manual run. |
 | 3 | Anomalies are held. In apply mode the safe writes were committed first. | Each `ROW … -> ANOMALY <reason> — <remedy>` line says what to do; resolve it or acknowledge it (the ack list below). It exits 3 every day until then. |
 | 4 | The backup precondition failed (`BACKUP refused: …`). Nothing was written. Only with `--apply` and a write planned: the dry run (the report-only DAG) logs `BACKUP would refuse: …` at WARNING and still exits 0 or 3 (or 2, over a cap, before it looks at the backup). | The tool wants the newest dump of the database in `/app/backups` that B2 holds with the same size (a dump still uploading is skipped; without `BACKUP_S3_BUCKET` the newest local dump), at most 30 h old. Fix `db_backup_daily` ("When db_backup_daily fails" above); the next run goes through. No flag skips this check. |
@@ -528,7 +529,9 @@ container. The tool bounds its B2 call at 60 s and, in the plan's read as in
 the write, every lock wait at 10 s and every statement at 60 s, and each of
 those ends inside the tool (exit 4 or 1 with its page; in a dry run the B2
 bound ends as the `BACKUP would refuse` WARNING): so 124 means something else
-is stuck. Nothing is committed unless a `DONE` line was logged;
+is stuck. A run without a `DONE` line has almost always committed nothing, but
+one stopped between COMMIT and `DONE` has: look at the archive's suffix (below)
+and, for a `.pending` one, at the rows it lists;
 **137** — the api container was restarted or killed mid-run (a deploy, the
 Sunday retrain's reload); **1 with no tool output** — `docker compose exec`
 itself failed (the api container is not running). For 124 and 137, look in
@@ -665,7 +668,7 @@ happened:
 |---|---|
 | `….jsonl.gz` | Committed: everything it lists was written. |
 | `….jsonl.gz.rolledback` | The run rolled back after writing the archive (a refused guard or gate, or the connection lost before COMMIT was sent): nothing it lists was written. Safe to delete. |
-| `….jsonl.gz.pending` | The run died around the COMMIT (killed, or the connection lost as COMMIT was sent): outcome unknown. Check whether its `matches` ids still exist (deleted rows) or carry `orphan_of` (retired rows). |
+| `….jsonl.gz.pending` | The run died around the COMMIT (killed, or the connection lost as COMMIT was sent): outcome unknown. Or the run committed and only the rename failed (the log and the page say `committed, but the archive could not be renamed`): everything it lists was written. When no line says which, check whether its `matches` ids still exist (deleted rows) or carry `orphan_of` (retired rows). |
 
 Lines are in re-insert order: first each written `matches` row (`action`,
 `reason`, `twin_id`, price counts and the full row as it was), then, for the
