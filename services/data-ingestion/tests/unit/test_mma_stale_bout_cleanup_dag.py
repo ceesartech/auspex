@@ -186,6 +186,13 @@ def test_the_kwargs_are_the_ones_a_dag_that_runs_on_prod_uses(cleanup, disk):
     assert set(the_task(cleanup).kwargs) == {"execution_timeout"} == set(disk.dag.tasks[0].kwargs)
 
 
+def test_the_docs_say_what_a_failing_backup_check_looks_like_in_report_only_mode(cleanup):
+    # The dry run reports a failing backup precondition at WARNING and exits 0 or 3, never 4
+    # (tests/unit/test_mma_stale_bout_cleanup_pg.py::_refused); the DAG ships in that mode.
+    assert "BACKUP would refuse" in cleanup.__doc__
+    assert "BACKUP would refuse" in (REPO / "OPERATIONS.md").read_text(encoding="utf-8")
+
+
 def test_the_timeouts_nest(cleanup):
     execution_timeout = the_task(cleanup).kwargs["execution_timeout"]
     assert isinstance(execution_timeout, timedelta) and execution_timeout == timedelta(minutes=10)

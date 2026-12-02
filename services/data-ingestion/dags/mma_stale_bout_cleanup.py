@@ -16,9 +16,12 @@ user's decision after seeing the first prod plan (OPERATIONS.md has the
 steps).
 
 A red task is the alert, in both modes: the tool exits 3 while a row needs a
-person (after committing the safe writes), 2 over a cap, 4 when the backup
-precondition fails, 1 on an error or a row that changed under it. It sends
-its own Telegram page saying which and why; notify_failure sends Airflow's.
+person (after committing the safe writes), 2 over a cap, 1 on an error or a
+row that changed under it, and (only with --apply and a write planned) 4 when
+the backup precondition fails. The dry run makes the same backup check for
+information only: a failure is a `BACKUP would refuse: ...` WARNING in the
+task log and changes neither the exit code nor the page. The tool sends its
+own Telegram page saying which and why; notify_failure sends Airflow's.
 
 * 07:40 UTC, off the pipeline's 15-minute tick: after the 02:00 backup (the
   tool refuses to write unless a dump at most 30 h old is verified, and never
@@ -31,8 +34,9 @@ its own Telegram page saying which and why; notify_failure sends Airflow's.
   host-side compose client, and a killed `docker exec` client does not stop
   the exec'd process. The tool bounds its own B2 call (60 s) and, in the
   plan's read as in the write, every lock wait (10 s) and every statement
-  (60 s); each of those ends as the tool's own exit 4 or 1 with its page. So
-  124 (the timeout fired) means something else is stuck.
+  (60 s); each of those ends inside the tool (exit 4 or 1 with its page; in a
+  dry run the B2 bound ends as the `BACKUP would refuse` WARNING). So 124 (the
+  timeout fired) means something else is stuck.
 * is_paused_upon_creation False: new DAGs start paused on this deployment,
   and a paused clean-up is a silent failure.
 * THE FIRST RUN IS AT DEPLOY, NOT AT 07:40. With catchup False and a

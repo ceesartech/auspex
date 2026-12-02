@@ -521,13 +521,14 @@ docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanu
 | 1 | An error; a row that changed between the plan and the lock, or was busy (`busy / changed since plan`); a plan that could not be read (`reading the plan failed`); a refused guard or after-state gate. Everything was rolled back. | Read the `ROLLED BACK — nothing committed: …` line. Busy / changed: nothing to do, the next run plans afresh. `reading the plan failed … lock timeout`: something held a table lock on `matches` (a migration, a VACUUM FULL, a wrapper's DDL) for more than 10 s; nothing to do once it is gone. A lost connection (`server closed the connection`, a `ROLLBACK itself failed` line): nothing was committed and the archive is renamed `.rolledback`. A gate or guard (`the after-state does not hold`, `rows that do not cascade reference the delete set`, `the foreign-key catalog is not one this tool was reviewed for`): a schema or a writer this tool does not know — do not force it; pause the DAG and review. `COMMIT failed … the outcome is unknown`: see the `.pending` archive below. An unusable ack list (`the ack list is unusable`): fix `scripts/data/mma_stale_bout_acks.csv`. |
 | 2 | Over a cap (`OVER CAP …`), or an unusable request (`REFUSED (exit 2): …`: a mistyped flag, `--stale-after-hours` under 96, a bad `--as-of`, no database url). Nothing was written, not even the writes under the cap. | Over a cap: review the plan, then the one-off below. The DAG passes no flag but `--apply`, so an unusable request only comes from a manual run. |
 | 3 | Anomalies are held. In apply mode the safe writes were committed first. | Each `ROW … -> ANOMALY <reason> — <remedy>` line says what to do; resolve it or acknowledge it (the ack list below). It exits 3 every day until then. |
-| 4 | The backup precondition failed (`BACKUP refused: …`). Nothing was written. | The tool wants the newest dump of the database in `/app/backups` that B2 holds with the same size (a dump still uploading is skipped; without `BACKUP_S3_BUCKET` the newest local dump), at most 30 h old. Fix `db_backup_daily` ("When db_backup_daily fails" above); the next run goes through. No flag skips this check. |
+| 4 | The backup precondition failed (`BACKUP refused: …`). Nothing was written. Only with `--apply` and a write planned: the dry run (the report-only DAG) logs `BACKUP would refuse: …` at WARNING and still exits 0 or 3 (or 2, over a cap, before it looks at the backup). | The tool wants the newest dump of the database in `/app/backups` that B2 holds with the same size (a dump still uploading is skipped; without `BACKUP_S3_BUCKET` the newest local dump), at most 30 h old. Fix `db_backup_daily` ("When db_backup_daily fails" above); the next run goes through. No flag skips this check. |
 
 Codes that are not the tool's: **124** — `timeout 300` fired inside the
 container. The tool bounds its B2 call at 60 s and, in the plan's read as in
 the write, every lock wait at 10 s and every statement at 60 s, and each of
-those ends as its own exit 4 or 1 with a page: so 124 means something else is
-stuck. Nothing is committed unless a `DONE` line was logged;
+those ends inside the tool (exit 4 or 1 with its page; in a dry run the B2
+bound ends as the `BACKUP would refuse` WARNING): so 124 means something else
+is stuck. Nothing is committed unless a `DONE` line was logged;
 **137** — the api container was restarted or killed mid-run (a deploy, the
 Sunday retrain's reload); **1 with no tool output** — `docker compose exec`
 itself failed (the api container is not running). For 124 and 137, look in
@@ -635,7 +636,8 @@ docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanu
 ### Enable apply
 
 1. Read the plan of the daily dry run (or run it by hand, above). The ROW lines
-   are exactly what an apply would write.
+   are exactly what an apply would write. Check the run's `BACKUP ok: …` line
+   too: `BACKUP would refuse: …` there means the first apply will exit 4.
 2. Flip `APPLY_ENABLED = True` in
    `services/data-ingestion/dags/mma_stale_bout_cleanup.py` and
    `COMMITTED_APPLY_ENABLED = True` in
