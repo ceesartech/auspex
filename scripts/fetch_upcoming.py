@@ -2435,11 +2435,24 @@ def no_winner_detail(reading: NoWinner, cards: tuple[tuple[float, float], ...], 
 
 # A finished MMA row's recorded result, read (and locked until the sweep
 # commits) before a result is written over it: _result_kind_allowed.
+#
+# FOR NO KEY UPDATE, never FOR UPDATE, as REDRAW_ROW_SQL. Whenever
+# _reconcile_match_row resolved the row and put it at this slot,
+# REDRAW_ROW_SQL has already locked it FOR NO KEY UPDATE in this same
+# transaction, and FOR UPDATE here would upgrade that lock: the upgrade
+# waits on the FOR KEY SHARE lock every child-row insert takes on its parent
+# match (odds, odds_snapshots, predictions, features_cache) while the sweep
+# still holds NO KEY UPDATE on the row, so a job that inserted a child row and
+# then writes the match row itself deadlocks with the sweep (5ecd739, which
+# held nothing on the row at this point, could not). FOR NO KEY UPDATE is the
+# lock the upsert that follows takes anyway (no key column changes), and it
+# still serialises this read with every writer of the row: an UPDATE, a
+# DELETE, mma_stale_bout_cleanup's SELECT ... FOR UPDATE, a FOR SHARE read.
 RESULT_KIND_SQL = """
     SELECT id, status, home_score, away_score, metadata
       FROM matches
      WHERE home_team_id = %s AND away_team_id = %s AND match_date = %s
-       FOR UPDATE
+       FOR NO KEY UPDATE
 """
 
 

@@ -469,7 +469,8 @@ class TestTheKindOfAResultIsKept:
         when = datetime(2026, 10, 10, 21, tzinfo=timezone.utc)
         assert fu._result_kind_allowed(cur, MMA, "h", "a", when, "draw", "x") is True
         sql = " ".join(cur.execute.call_args.args[0].split())
-        assert sql.endswith("FOR UPDATE") and cur.execute.call_args.args[1] == ("h", "a", when)
+        # FOR NO KEY UPDATE, never FOR UPDATE: the comment above fu.RESULT_KIND_SQL
+        assert sql.endswith(" FOR NO KEY UPDATE") and cur.execute.call_args.args[1] == ("h", "a", when)
 
     def test_other_sports_are_not_read(self):
         cur = MagicMock()

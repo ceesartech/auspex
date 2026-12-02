@@ -917,6 +917,53 @@ class TestTheRowLock:
             sweep.close()
             odds.close()
 
+    PAST = (_pre("911", CARD, "Al", "Bo"), _pre("912", CARD, "Cy", "Di"))
+    FINALS = (_comp("911", CARD, "Al", "Bo"), _comp("912", CARD, "Cy", "Di"))
+
+    def test_the_results_sweep_and_the_odds_job_do_not_wait_on_each_other(self, dsn):
+        """The same meeting on the results path, where the result-kind read (fu.RESULT_KIND_SQL) locks the row a
+        second time, after the re-open's read. Under FOR UPDATE that second read waited on the odds job's FOR KEY
+        SHARE while the sweep already held FOR NO KEY UPDATE on the row, so a job that then wrote the match row
+        itself deadlocked with the sweep. One step at a time: the odds job has written bout 2; between the sweep's
+        two reads of a row the odds job writes bout 1 too; the sweep records both finals and commits; the odds job
+        then writes bout 1's matches row and commits. lock_timeout turns any wait into a failure."""
+        conn = psycopg2.connect(**dsn)
+        with conn.cursor(cursor_factory=RealDictCursor) as c:
+            league = _league(c)
+            assert _list(c, league, *self.PAST) == 2
+            bout_1, bout_2 = _id_of(c, "Al", "Bo"), _id_of(c, "Cy", "Di")
+        conn.commit()
+        conn.close()
+        sweep, odds = psycopg2.connect(**dsn), psycopg2.connect(**dsn)
+        try:
+            with sweep.cursor(cursor_factory=RealDictCursor) as c, odds.cursor(cursor_factory=RealDictCursor) as o:
+                c.execute("SET lock_timeout = '500ms'")
+                o.execute("SET lock_timeout = '500ms'")
+                assert flo.insert_snapshot_row(o, bout_2, "book", "moneyline", "home", 1.9, None) is True
+                inserted: list[bool] = []
+
+                def the_odds_job_on_bout_1(_sweep_cursor):
+                    # the sweep has read the row it writes (fu.REDRAW_ROW_SQL) and holds it until it commits
+                    if not inserted:
+                        inserted.append(flo.insert_snapshot_row(o, bout_1, "book", "moneyline", "home", 2.1, None))
+
+                between = _WriterInBetween(c, fu.RESULT_KIND_SQL, the_odds_job_on_bout_1)
+                assert _results(between, league, *self.FINALS) == 2  # the sweep waits on neither bout ...
+                assert inserted == [True] and between.let_in == 2  # ... nor the odds job on the sweep
+                sweep.commit()
+                o.execute("UPDATE matches SET venue = 'the odds job' WHERE id = %s", (bout_1,))
+                odds.commit()
+                for bout in (bout_1, bout_2):
+                    row = _match(c, bout)
+                    assert (row["status"], row["home_score"], row["away_score"]) == ("finished", 1, 0)
+                assert _get(c, "matches", bout_1, "venue") == {"venue": "the odds job"}
+                c.execute("SELECT match_id::text AS match_id FROM odds_snapshots")
+                assert sorted(r["match_id"] for r in c.fetchall()) == sorted([bout_1, bout_2])
+                assert _counted() == {}
+        finally:
+            sweep.close()
+            odds.close()
+
     def test_a_reopen_does_not_wait_on_the_odds_job_either(self, dsn):
         """The same for the row the lock is there for: a re-draw release ESPN lists again, with a price the odds
         job is still writing. The re-open goes through; the odds job's row stays on the bout."""
