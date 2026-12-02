@@ -576,9 +576,11 @@ def test_card_days_names_both_days_a_utc_kickoff_can_be_filed_under():
     assert msc.card_days(datetime(2026, 11, 8, 1, 0, tzinfo=timezone.utc)) == "2026-11-07,2026-11-08"
     assert msc.card_days(datetime(2026, 11, 7, 22, 0, tzinfo=timezone.utc)) == "2026-11-06,2026-11-07"
     assert msc.card_days(datetime(2027, 1, 1, 3, 0, tzinfo=timezone.utc)) == "2026-12-31,2027-01-01"
-    # a kickoff carried in another zone is read in UTC, as the ROW line prints it
+    # a kickoff carried in another zone is read in UTC, as the ROW line prints it: 05:00 JST on the 8th is 20:00Z on
+    # the 7th, so its own date (the 8th) would name the wrong pair of days
     tokyo = timezone(timedelta(hours=9))
-    assert msc.card_days(datetime(2026, 11, 8, 10, 0, tzinfo=tokyo)) == "2026-11-07,2026-11-08"
+    assert msc.card_days(datetime(2026, 11, 8, 5, 0, tzinfo=tokyo)) == "2026-11-06,2026-11-07"
+    assert msc.card_days(datetime(2026, 11, 8, 10, 0, tzinfo=tokyo)) == "2026-11-07,2026-11-08"  # 01:00Z on the 8th
 
 
 def test_the_backfill_remedy_carries_the_cards_days_not_a_placeholder():
@@ -653,6 +655,26 @@ OPEN_REC_ROWS = [
         "twins that disagree",
         fork(recs_by_match=("pending",), twins=(twin(1), twin(3, OTHER, 0, 1))),
         "manual",
+    ),
+    (
+        "a pending rec here and an open rec filed on another row (the rec repair settles only the first)",
+        fork(recs_by_match=("pending",), recs_via_prediction=(via("pending", OTHER),)),
+        "manual",
+    ),
+    (
+        "a pending rec on a plain cancelled row with a scored twin (the rec repair reads no such row)",
+        facts(twins=(twin(),), recs_by_match=("pending",)),
+        "manual",
+    ),
+    (
+        "no result anywhere, and an open rec filed on another row (a backfill settles only the one filed here)",
+        fork(twins=(), recs_by_match=("pending",), recs_via_prediction=(via("pending", OTHER),)),
+        "manual",
+    ),
+    (
+        "a pending rec beside a settled one on a scheduled duplicate (only the open recs decide)",
+        fork(recs_by_match=("pending", "lost")),
+        "twin",
     ),
 ]
 
