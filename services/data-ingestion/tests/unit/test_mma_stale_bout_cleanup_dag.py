@@ -7,7 +7,8 @@ imports are stubbed and the file is executed as the dag-processor would
 schedule, live on creation, one run at a time, no retry; one task whose
 command is cleanup_command(APPLY_ENABLED) — the tool's dry run in the api
 container under `timeout 300`, and with apply enabled the same command plus
---apply; the committed constant is False (report-only); both commands are
+--apply; the committed constant is COMMITTED_APPLY_ENABLED below (False:
+report-only), so enabling apply is a two-line commit; both commands are
 valid bash and pass only flags the script defines; the kwargs are the names
 and types Airflow takes (the stubs accept anything, so they are compared
 with disk_maintenance's, which runs on prod); and the tool's own time bounds
@@ -33,6 +34,9 @@ DRY_RUN = (
     "docker compose -f /opt/auspex/docker-compose.yml exec -T api timeout 300 python "
     "/app/scripts/mma_stale_bout_cleanup.py"
 )
+# The committed value of the DAG's APPLY_ENABLED. Enabling apply is a two-line commit: that constant and this one
+# (OPERATIONS.md, "MMA stale bouts" > "Enable apply"). Either line alone fails the pin below.
+COMMITTED_APPLY_ENABLED = False
 
 
 class FakeDAG:
@@ -125,13 +129,14 @@ def test_one_task_runs_the_command_for_the_committed_switch(cleanup):
     assert task.bash_command == cleanup.cleanup_command(cleanup.APPLY_ENABLED)
 
 
-def test_the_committed_switch_is_report_only(cleanup):
+def test_the_committed_switch_is_the_one_pinned_here(cleanup):
     # The flip to True is the user's decision after seeing the first prod plan (OPERATIONS.md, "MMA stale
-    # bouts"): change the constant in the DAG and this test in the same commit.
-    assert cleanup.APPLY_ENABLED is False
+    # bouts"): change the constant in the DAG and COMMITTED_APPLY_ENABLED above in the same commit.
+    assert cleanup.APPLY_ENABLED is COMMITTED_APPLY_ENABLED
+    flags = " --apply" if COMMITTED_APPLY_ENABLED else ""
     command = the_task(cleanup).bash_command
-    assert command == cleanup.cleanup_command(False) == DRY_RUN
-    assert "--apply" not in command and "--" not in command.split("mma_stale_bout_cleanup.py", 1)[1]
+    assert command == cleanup.cleanup_command(COMMITTED_APPLY_ENABLED) == DRY_RUN + flags
+    assert command.split("mma_stale_bout_cleanup.py", 1)[1] == flags  # report-only: no flag at all
 
 
 def test_apply_enabled_adds_only_the_apply_flag(cleanup):

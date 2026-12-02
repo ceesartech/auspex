@@ -9,9 +9,11 @@ of a finished bout that a settled rec pins, and reports everything else.
 REPORT-ONLY UNTIL APPROVED. `APPLY_ENABLED = False` below makes the task run
 the tool's dry run: it reads, classifies, logs the plan (the ROW and PLAN
 lines) and checks the backup, and writes nothing. Flipping the constant to
-True is the whole change that lets it write; that one-line commit is the
+True is the only change that lets it write; that two-line commit (this
+constant and COMMITTED_APPLY_ENABLED in the test beside this DAG, which pins
+the committed value: either line alone fails CI, and nothing deploys) is the
 user's decision after seeing the first prod plan (OPERATIONS.md has the
-steps, and the test beside this DAG pins the committed value).
+steps).
 
 A red task is the alert, in both modes: the tool exits 3 while a row needs a
 person (after committing the safe writes), 2 over a cap, 4 when the backup
@@ -55,7 +57,8 @@ from airflow.providers.standard.operators.bash import BashOperator
 from airflow.sdk import DAG
 from alerting import notify_failure  # shared Telegram failure alerting
 
-# False: the daily task is a dry run. True: it runs with --apply. See the docstring before changing it.
+# False: the daily task is a dry run. True: it runs with --apply. See the docstring before changing it (and change
+# COMMITTED_APPLY_ENABLED in tests/unit/test_mma_stale_bout_cleanup_dag.py in the same commit).
 APPLY_ENABLED = False
 
 DOCKER_EXEC = "docker compose -f /opt/auspex/docker-compose.yml exec -T api"

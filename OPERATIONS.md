@@ -635,13 +635,15 @@ docker compose exec -T api timeout 300 python /app/scripts/mma_stale_bout_cleanu
 1. Read the plan of the daily dry run (or run it by hand, above). The ROW lines
    are exactly what an apply would write.
 2. Flip `APPLY_ENABLED = True` in
-   `services/data-ingestion/dags/mma_stale_bout_cleanup.py` and the pin in
-   `services/data-ingestion/tests/unit/test_mma_stale_bout_cleanup_dag.py`
-   (`test_the_committed_switch_is_report_only`) in one commit, and push. The
-   DAG folder is bind-mounted: the dag-processor picks the change up within
-   about 5 minutes and the next 07:40 run applies.
-3. To stop it: flip the constant back, or pause the DAG (it has its own pause,
-   unlike a pipeline task).
+   `services/data-ingestion/dags/mma_stale_bout_cleanup.py` and
+   `COMMITTED_APPLY_ENABLED = True` in
+   `services/data-ingestion/tests/unit/test_mma_stale_bout_cleanup_dag.py` in
+   one commit (two lines; either alone fails CI and nothing deploys), and
+   push. The DAG folder is bind-mounted: once the deploy has pulled the commit,
+   the dag-processor picks the change up within about 5 minutes and the next
+   07:40 run applies.
+3. To stop it: flip both lines back (or revert that commit), or pause the DAG
+   (it has its own pause, unlike a pipeline task).
 
 A first apply can also be run by hand (`timeout 300 … --apply`, same defaults)
 before the flip. Either way a write needs the backup precondition above, and a
@@ -667,10 +669,10 @@ deleted rows, every row of every table the foreign-key catalog shows cascading
 from `matches(id)` (`table`, `via`, `row`). To reverse — prod writes, so with a
 verified backup and operator approval, as any other:
 
-1. **Pause `mma_stale_bout_cleanup` first** (or flip `APPLY_ENABLED` back). A
-   restored row is exactly the row the tool wrote: the next apply deletes a
-   re-inserted row again at once, and labels an un-retired one again after one
-   night of backup soak.
+1. **Pause `mma_stale_bout_cleanup` first** (or flip both lines of "Enable
+   apply" back and wait for the deploy). A restored row is exactly the row the
+   tool wrote: the next apply deletes a re-inserted row again at once, and
+   labels an un-retired one again after one night of backup soak.
 2. A **DELETE**: re-insert each line in file order, every row with its own id
    (`<table>` is the line's `table`, `<row json>` its `row`):
    `INSERT INTO <table> SELECT * FROM jsonb_populate_record(NULL::<table>,
