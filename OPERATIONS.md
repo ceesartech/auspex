@@ -475,7 +475,9 @@ cancelled row without ESPN's dropped-from-card proof (a re-drawn slot no
 finished card has spoken for, ESPN's own cancel, an operator's cancel) is an
 ANOMALY with or without a rec: that is how a fought bout whose result missed
 its row is noticed. `rec_home` needs the same proof and passes the same checks
-as a DELETE; the rec's foreign key is the only reason the row stays.
+as a DELETE; the rec's foreign key is the only reason the row stays. One
+difference: a rec filed on another row through this row's prediction is
+`rec_filed_elsewhere` only when nothing is filed on the row itself.
 
 **The DAG is report-only until `APPLY_ENABLED` is flipped** (below): the daily
 task is the tool's dry run. It writes nothing, and it still turns red (and

@@ -32,8 +32,11 @@ RETIRE  a duplicate of a finished bout that a settled rec still pins through
 Everything else is HELD and reported on every run:
 KEEP    expected for ever (INFO): a bout a rec is filed on that would
         otherwise be DELETEd (rec_home: the same never-fought proof and the
-        same checks; the rec's foreign key is why the row stays), a duplicate
-        this tool retired (retired_duplicate), a row on the ack list.
+        same checks; the rec's foreign key is why the row stays. A second rec
+        that reaches the row only through its prediction does not change that:
+        rec_filed_elsewhere is reported only when nothing is filed on the
+        row), a duplicate this tool retired (retired_duplicate), a row on the
+        ack list.
 WAIT    a write that waits one more night (INFO): the row changed after the
         backup this run accepted was taken (backup_soak).
 ANOMALY a row a person must look at (ERROR, with a remedy sentence: REMEDIES,

@@ -313,9 +313,11 @@ TRUTH = [
         "scheduled_no_result",
         None,
     ),
-    # 8. cancelled, no twin. A rec filed on the row is its home ONLY when the row would otherwise be deleted:
-    #    the grader voids every open rec on a cancelled row 72 h after kickoff, so a rec proves nothing, and a
-    #    fought bout whose result missed its row must stay an anomaly whether or not it carried a rec.
+    # 8. cancelled, no twin. A rec filed on the row is its home only once the row has passed every check a DELETE
+    #    passes (another rec filed elsewhere through its prediction does not unseat it: "the rec home beats another
+    #    rec filed elsewhere"): the grader voids every open rec on a cancelled row 72 h after kickoff, so a rec
+    #    proves nothing, and a fought bout whose result missed its row must stay an anomaly whether or not it
+    #    carried a rec.
     ("a void rec filed on the row", facts(recs_by_match=("void",)), "KEEP", "rec_home", None),
     ("a history row filed on the row", facts(history_by_match=2), "KEEP", "rec_home", None),
     (
@@ -328,6 +330,20 @@ TRUTH = [
     (
         "the rec home beats another rec filed elsewhere",
         facts(recs_by_match=("void",), recs_via_prediction=(via(match_id=OTHER),)),
+        "KEEP",
+        "rec_home",
+        None,
+    ),
+    (
+        "the rec home (a history row) beats a rec filed elsewhere",
+        facts(history_by_match=1, recs_via_prediction=(via(match_id=OTHER),)),
+        "KEEP",
+        "rec_home",
+        None,
+    ),
+    (
+        "the rec home beats a rec filed on no row",
+        facts(recs_by_match=("void",), recs_via_prediction=(via("void", ROW), via(match_id=None))),
         "KEEP",
         "rec_home",
         None,
