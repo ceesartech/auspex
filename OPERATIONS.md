@@ -756,6 +756,35 @@ row that changed), but it costs a failed run.
 - A re-drawn bout ESPN lists again in the other fighter order or at a moved
   kickoff, under the same id or a new one, still forks a new row; the released
   row then shows up here as `pair_row_nearby` or `unpinned_duplicate`.
+- **The same fork, when ESPN then lists the final the released row's way
+  round (`results_refused`)**: no row takes the result. The MMA step of
+  `fetch_results` (`auspex_pipeline`) exits 3 on every 15-minute run while the
+  card is inside the results sweep's 3-day look-back, so the task is red.
+  `fetch_results` keeps that DAG's default `retries=1`: each tick runs every
+  sport's results sweep twice and sends one page. The other sports' results are
+  still committed, and the grader still runs (after the retry). The task log
+  says `Refusing the mma result for … row <id> at that slot is 'cancelled' on
+  purpose …` and `… fight-card result(s) ESPN reports final for a row cancelled
+  on purpose`; a final for a duplicate retired by label, or for a bout cancelled
+  by hand, is refused the same way.
+  What to do: the ERROR line names the row and the remedy. Here it is one bout
+  on two rows, and a person removes one of them (a reviewed prod write:
+  `merge_mma_fighters.py` folds only into a finished row, and neither is). Once
+  the fork no longer holds the listing, the next sweep re-opens the released row
+  and records the result itself; after the look-back, `backfill_results.py
+  --sport mma --dates <the card's day>` does. Left alone, the pages stop when
+  the card leaves the look-back, and once the rows are stale the daily clean-up
+  reports both: the released row as `pair_row_nearby`, the fork as
+  `scheduled_no_result`. The backfill that second remedy names is refused the
+  same way (`identity_refused`) until one row is gone, so do not acknowledge the
+  row on it.
+- **ESPN's own CANCELED or POSTPONED listing of a re-drawn pairing is not taken
+  as proof.** The finished card still names the two fighters, so the released
+  row is not stamped as dropped: every results sweep of that card logs `… a
+  result missed its row: … or ESPN lists the bout without a result. Not stamped
+  as dropped.` at ERROR and exits 0 (it is not counted), and the daily clean-up
+  reports the row as `redrawn_unproven`. The backfill its remedy names changes
+  nothing, so it is reported every day until a person acks it.
 - ESPN's own `STATUS_CANCELED` on a bout is not taken as delete proof
   (`cancel_unproven`): review, then ack. That holds with a rec filed on the
   row too: a cancelled bout that had a rec needs the ack just the same.
