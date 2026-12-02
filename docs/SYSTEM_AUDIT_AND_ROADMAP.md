@@ -2123,6 +2123,191 @@ with the growth-rate driver (WAL) eliminated.
 >   dry run otherwise plans `delete_no_twin=8` (bouts dropped from the 10-31
 >   and 11-07 cards, 0 recs) — routine, operator-run, not urgent.
 
+> **Update (2026-12-02): stale MMA bouts are cleared by a daily job
+> (report-only until approved); a fought bout was found `cancelled` after 21
+> days, and stays so until the operator's backfill below**
+> (autoclear: tool `25f471b`, `7f53a9c`, `5d0900e`, `56de88b`, `4d115f4`,
+> `5d1477d`, `591d470`, `e24f935`; ingestion `100bb49`, `b47be2a`, `bac081a`,
+> `1d3392a`; review fixes `191f604`, `19acecf`, `41652d0`, `8c15676`,
+> `87c9daa`, `657c07d`, `05e3f69`, `0bdcf5d`, `337c4bd`, `ae7796f`, `bdc1e0a`,
+> `c81c929`; cross-stream test `84ce959`; second review round `dd0b93c`,
+> `892ca1e`, `96bf30e`, `1ca8581`, `1327778`, `a54fa98`, `be707c9`, `1250f06`,
+> `708b202`, `d15e9d0`, `a681a64`, `8acdd6c`, `eef8ad1`, `7d9affa`, `a32fa38`,
+> `ea2e536`; not a model lever, no served probability changed; **no prod write
+> yet**).
+> The user asked for the stale MMA bouts to be cleared automatically. Prod
+> (2026-11-28, read-only) held 17 stale UFC rows (not `finished`, kickoff over
+> 96 h old, so past the results sweep's 3-day look-back): 7 bouts a finished
+> card dropped (`DROPPED_FROM_CARD`), 3 re-drawn slots (`redrawn_espn_id`, no
+> proof), the 6 kickoff forks of the 11-15 entry, and Holland v Smith 07-19
+> (cancelled with proof, a void rec filed on it).
+> - **The finding: a result lost for 21 days.** One of the 3 re-drawn rows is
+>   a fought bout: Austin Bashi v Carlos Calderon, UFC 2026-11-07 (row
+>   `0f6e52e8`, ESPN competition 401933235, `STATUS_FINAL`, Bashi won). ESPN
+>   swapped Bashi's opponent under competition 401928114, listed the original
+>   pairing again, then listed Bashi v Calderon under a new id.
+>   `_release_redrawn_slot` had cancelled the row for good, the fixtures path
+>   stamped the new id onto the cancelled row, and on fight night the results
+>   upsert refused the final with a WARNING on every sweep. No rec was on the
+>   row; its pre-fight prediction (11-04, Bashi) was never graded.
+> - **Supersedes the 11-15 entry.** (1) "The two re-drawn 2026-11-07 bouts
+>   were cancelled by `cancel_dropped_bouts` (`DROPPED_FROM_CARD`), as
+>   designed" stands for the two bouts it names (Lorenço v Hines `39744d58`,
+>   Schultz v Kondratavičius `b433c944`, stamped 2026-11-08 04:15Z; 2 of the 7
+>   proven drops), but it was not the whole card: that check missed three
+>   other 11-07 rows that `_release_redrawn_slot` had cancelled as re-drawn
+>   slots with no proof (`bca3f56a`, `a3c2eb51`, and `0f6e52e8`, the fought
+>   bout). (2)
+>   The `delete_no_twin=8` item (routine, operator-run, not urgent) is withdrawn:
+>   `repair_fixture_orphans.py --sport mma` reads no metadata and its plan
+>   (10 deletes on 11-28) includes the fought bout. An MMA `--apply` of that
+>   tool is now refused unless pinned row by row (`--expect-rows`). (3) The 6
+>   forks are no longer left `scheduled`: the daily job retires them by label.
+> - **Ingestion fix** (`scripts/fetch_upcoming.py`, card sports only; live with
+>   the deploy). A re-drawn slot is no longer for good: a release ESPN lists
+>   again at its slot is re-opened (`reopened_redrawn_espn_id`), on the
+>   fixtures and the results path, so the result lands and the outcome trigger
+>   grades it; a finished card stamps the dropped-from-card proof on a release
+>   it does not list (never on a card with an unparseable competition or an
+>   unresolved side, which now proves nothing for the existing cancel either);
+>   a final refused on a cancelled UFC row is counted (`results_refused`, exit
+>   3), not just logged. The re-open's row read locks `FOR NO KEY UPDATE`: the
+>   first version took `FOR UPDATE` and deadlocked with the odds job's
+>   child-row inserts (found in review, reproduced, fixed). Tennis, soccer and
+>   NHL execute byte-identical statements (a recorded-statement pin taken on
+>   the pre-fix code).
+> - **The daily job** (`scripts/mma_stale_bout_cleanup.py`; DAG
+>   `mma_stale_bout_cleanup`, 07:40 UTC, `timeout 300` in the api container;
+>   runbook: OPERATIONS.md "MMA stale bouts"). Two writes only. DELETE a
+>   cancelled row on ESPN's own proof, when nothing suggests the bout was
+>   fought on another row (no finished twin, no pair row nearby, no ESPN id,
+>   no rec, and the fighters' replacement opponents carry different ESPN
+>   athlete ids). RETIRE a duplicate of a finished bout that a settled rec
+>   pins: `status 'cancelled'` + `metadata.orphan_of` + `orphan_note`; nothing
+>   moves, no rec is rewritten. Every other row is held and listed each day:
+>   KEEP, WAIT, or ANOMALY with a fixed remedy; an anomaly exits 3 (after the
+>   safe writes) until it is resolved or acknowledged in
+>   `scripts/data/mma_stale_bout_acks.csv`. Guards: caps (6 deletes per card,
+>   20 deletes, 8 retires), a B2-verified dump at most 30 h old that already
+>   holds the row (else it waits a night), a write-once archive fsynced before
+>   the first write, one REPEATABLE READ transaction with the rows locked and
+>   re-classified, after-state gates (recs fingerprint, counts). It pages by
+>   Telegram on any non-zero exit. **Ships report-only**: `APPLY_ENABLED =
+>   False` makes the task a dry run; the flip is the user's decision.
+> - **Review.** A five-lens design review before any code (19 serious
+>   findings, all folded into the spec). Then seven independent reviewers on
+>   the merged tree: 43 findings (0 blocker, 10 major covering 6 distinct
+>   defects, 33 minor), all fixed and re-verified by a closing check. The
+>   majors: a cancelled row with a rec filed on it but no proof was a quiet
+>   keeper (now an anomaly; a rec is no evidence either way); the `FOR
+>   UPDATE` deadlock; the orphan tool still planning the held rows as deletes;
+>   a reversal undone by the next run (the ack list can now hold a write); two
+>   unpinned guards (the twin window, the league predicate). Mutation check,
+>   independent of the implementers' own (89 + 44, all killed): tool 288
+>   tried, 30 survived (8 equivalent, 22 killed by new tests); ingestion 106
+>   tried, 9 survived (1 equivalent, 8 killed); one more from the closing
+>   check, killed.
+> - **Second review round** (three reviewers and a skeptic per finding on the
+>   tree at `84ce959`: 21 findings, 15 upheld (1 major), 6 never verified because
+>   the skeptics hit a usage limit and decided by the lead). In the code: a row
+>   on the ack list is never written, whatever reason it is listed under (a
+>   planned write listed under another reason is ANOMALY `ack_mismatch`, exit 3,
+>   and its remedy names the reason to list it under; before, a wrong reason let
+>   the write through), and `RESULT_KIND_SQL` (MMA results path) locks `FOR NO
+>   KEY UPDATE`: with the re-open's read ahead of it, `FOR UPDATE` was a lock
+>   upgrade that deadlocked with a job that inserts a child row and then writes
+>   the match row. In the tests: the major, CI pinned the committed ack list
+>   EMPTY, so the runbook's own ack procedure would have turned CI red and
+>   blocked every deploy; it now has to load. Enabling apply is a two-line
+>   commit (`APPLY_ENABLED` in the DAG, `COMMITTED_APPLY_ENABLED` in its test);
+>   either line alone fails CI. Remedy choice, the plan read's timeouts and an
+>   import-time clock are pinned. In the runbook: a re-insert statement that
+>   broke on an apostrophe, exit codes, the backup check in report-only mode,
+>   Airflow's `is_paused` string, two more known limits. Last, the
+>   `pair_row_nearby` remedy no longer sends a person to `merge_mma_fighters.py`
+>   for two rows of which neither is finished. A closing reviewer, on a fresh
+>   read of the round's diff, found one more: an unclosed quote in the ack list
+>   swallowed the next listed row, which the next apply would have deleted; the
+>   list is now read strictly and refused (exit 1). Mutants of the round, all killed:
+>   5 on Postgres, 11 without a database.
+> - **Rehearsal** (throwaway PG 14 cluster, UTC, the 27 migrations, loaded
+>   from one read-only snapshot export of every prod MMA row taken 2026-11-28
+>   09:01Z; a real `pg_dump` before each write; ESPN's saved 11-07 card). Both
+>   orders end byte-identical: clean-up 7 deleted + 6 retired + 1 kept + 3
+>   anomalies (exit 3); backfill of 11-07 `PLAN results=14 flipped=0
+>   inserted=0 cancelled=0 stamped=0 rescored=0 other=3 recs_settled=0
+>   recs_voided=0 recs_other=0 recs_left=0 fetch_failed=0 identity_refused=0`
+>   (Bashi v Calderon `finished` 1-0, its prediction graded correct, the two
+>   other re-drawn rows stamped); the same day those two wait for a dump, the
+>   next run deletes them; then exit 0 with 7 keepers, and a re-run plans
+>   nothing. MMA rows 2,056 → 2,047, finished 2,025 → 2,026, predictions
+>   1,698 → 1,665 (the 33 on deleted rows, archived), recs unchanged byte for
+>   byte. The checks behind `repair_stranded_recs_mma.sh --verify-a/-b` read
+>   the same before and after (21 reviewed recs, `0|49`, `7|49`, the orphan
+>   tool's `left=7`). Re-inserting from the archive restores every table
+>   exactly. The other three saved cards (10-31, 11-14, 11-21) plan no change.
+>   Both orders were run again on the final code (`ea2e536`, 12-02): same plans,
+>   same end state.
+> - **Tests.** At `84ce959` the repo-root suite was green: 5,736 passed, 14
+>   skipped (5,193 before the change). Final code (`ea2e536`): every new or
+>   changed repo-root test file, Postgres ones included, 963 passed on Python
+>   3.13 and again on 3.11 (CI's and the api image's); data-ingestion suite 48
+>   passed (CI's selection); flake8 / black / isort clean with CI's pinned
+>   versions. The whole repo-root suite at `a32fa38` ran inside the new agent
+>   sandbox: 5,585 passed, 14 skipped, 167 failed, all in six shell-wrapper test
+>   files this change does not touch (`84ce959` fails the same tests there: the
+>   machine's new commit hook rejects dashes in the tests' throwaway
+>   repositories, and the sandbox denies `ps` and writes to `/tmp`); CI has
+>   neither. The Postgres tests ran on one shared PG 14 server over localhost,
+>   because macOS was out of SysV shared-memory IDs and no new cluster started.
+> - **Prod, read-only, before the deploy** (2026-11-29 02:42Z; the final code
+>   run from a temp copy in the api container, paging off, nothing written).
+>   The dry run plans exactly the rehearsed 7 / 6 / 1 / 3 on the same 17 rows
+>   and the backup check passes against B2 (`betting_system-2026-11-29T020001Z.dump`
+>   verified, 413,203,478 bytes). On PostgreSQL 15.20 with the real schema
+>   (122 foreign keys): the catalog walk finds 10 cascades from `matches`, the
+>   3 expected blockers and nothing it does not support; the 7 deletes reach
+>   26 predictions and 14 feature rows (as on the replica); the lock, DELETE
+>   and RETIRE statements plan (EXPLAIN only, in a READ ONLY transaction).
+>   That probe ran the code at `84ce959`. Checked again 2026-12-02 21:30Z: the
+>   same 17 stale rows, 2,067 MMA matches (2,025 finished), deploy head
+>   `5ecd739`, next UFC card 2026-12-05 15:00Z.
+> - **Found on the way, not part of this change.** `betting-celery-worker` is in
+>   a restart loop on prod (23,600 restarts by 2026-12-02): the api image of
+>   `5ecd739` installed `kombu` 5.7.0 (a dependency of the pinned
+>   `celery==5.4.0` that nothing pins), which refuses the pinned
+>   `redis==5.2.1`. Pin `kombu` or raise `redis`, then rebuild.
+> - **Operator.** (1) Record the lost result, any time after the deploy:
+>   `docker compose exec -T api python /app/scripts/backfill_results.py --sport mma --dates 2026-11-07`
+>   (dry run; expect the PLAN line above), then the same with `--apply
+>   --expect-plan results=14,flipped=0,inserted=0,cancelled=0,stamped=0,rescored=0,other=3,recs_settled=0,recs_voided=0,recs_other=0,recs_left=0,fetch_failed=0,identity_refused=0`,
+>   then `python /app/scripts/compute_features_mma.py --all-finished --force`.
+>   Until then the daily run is red (3 `redrawn_unproven` rows). The page
+>   names other days for the same card (`--dates 2026-11-06,2026-11-07` for
+>   two rows, `2026-11-07,2026-11-08` for the third): it is ONE backfill, run
+>   once; any of those forms plans the PLAN line above and passes the same
+>   `--expect-plan` (checked 2026-12-01 against live ESPN: 11-06 and 11-08
+>   list no UFC card, and the live 11-07 card is identical to the saved one
+>   the rehearsal used). A second run plans `other=0` and the pinned apply
+>   refuses, nothing written. (2) Approve
+>   the flip of `APPLY_ENABLED` (a two-line commit, the DAG and its test; first
+>   apply: 7 deletes + 6 labels, or 9 + 6 after the backfill; reversible from
+>   the archive). (3) Still open from 11-15: the horse-racing close-out run 2.
+> - **Known limits, deferred and loud.** A release ESPN lists again OFF its
+>   slot (the other fighter order or a moved kickoff, under the same or a new
+>   id) still forks a row: the sweep logs "a result missed its row" and the
+>   daily job reports the release (`pair_row_nearby` / `unpinned_duplicate`)
+>   until a person acts. ESPN's own `STATUS_CANCELED` is not delete proof
+>   (`cancel_unproven`, ackable). A rec the grader voided on a row that is
+>   later re-opened and finished stays void. The retired forks `84cdc8e7` and
+>   `dabf8a64` keep their prices (their twins hold none): a reviewed operator
+>   move. Bout-less fighter rows are not this job's. The DAG's first run
+>   fires at deploy, not 07:40. Open follow-ups: NBA and NFL replays in the
+>   recorded-statement pin; taking ESPN's own cancel or postponement of a
+>   re-drawn pairing as proof; `fetch_results`' default `retries=1` (a standing
+>   `results_refused` reruns every sport's results sweep once and pages on each
+>   15-minute tick).
+
 > **Update (2026-09-02) — UI: panes showed ~3 matches, detail page
 > overflowed, deploys broken by a GitHub 401.** Three root causes, all
 > fixed in one push. (1) `GET /predictions/upcoming` applied `LIMIT` to
