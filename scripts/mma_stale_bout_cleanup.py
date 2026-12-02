@@ -305,8 +305,8 @@ UNPINNED_NO_WINNER = (
 )
 
 
-# Not in REMEDIES (those are classify()'s reasons, and every one of them can be listed): this one is made by
-# plan_rows from the ack list itself, and load_acks refuses it as a reason.
+# Not in REMEDIES (those are classify()'s reasons, the ones a row can be listed under, open_rec apart): this one
+# is made by plan_rows from the ack list itself, and load_acks refuses it as a reason.
 ACK_MISMATCH_REMEDY = (
     "the row is on the ack list under another reason, and this run would <write> it: a listed row is never "
     "written; to keep it, correct its reason in the ack list to <reason>; to let the write go ahead, remove it "

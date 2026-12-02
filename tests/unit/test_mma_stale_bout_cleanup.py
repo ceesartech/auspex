@@ -923,6 +923,12 @@ def test_a_listed_row_is_never_written_whatever_reason_it_is_listed_under(listed
     assert "correct its reason in the ack list to dropped_from_card" in sentence
     assert msc.row_line(p).endswith("cancelled -> ANOMALY ack_mismatch")
     assert len(msc.stale_acks([p], acks)) == 1  # and the WARNING still names the listed reason
+    # everything else that reads a decision takes the new reason: the soak, the drift signature, the log, the page
+    assert msc.apply_soak([p], T0) == [p] and msc.write_signature([p]) == {}
+    msc.log_plan([p])
+    page = msc.page_text(3, True, "", [p], T0 + timedelta(days=10), 96)
+    assert "PLAN delete=0 retire=0 keep=0 acked=0 wait=0 anomaly=1" in page
+    assert f"ack_mismatch, held 6 days: {sentence}" in page and "<" not in sentence
 
     retire = {ROW: msc.Ack(ROW, "dropped_from_card", "un-retired by hand on 11-29; reviewed")}
     (q,) = msc.plan_rows([fork()], retire)

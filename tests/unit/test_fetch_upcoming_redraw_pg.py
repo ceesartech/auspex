@@ -22,7 +22,8 @@ refused with a WARNING: a fought bout sat cancelled for 21 days.
     a duplicate's, another status_source);
   * the row read of the re-open locks the row against every other writer of
     it until the sweep commits, and not against a child-row insert: the
-    fixtures sweep and the odds job do not wait on each other;
+    fixtures sweep and the odds job do not wait on each other, nor do the
+    results sweep and the odds job;
   * a finished card stamps the releases it does not list, once, with the
     release's marker kept; not a future-dated one, not one the card lists, not
     from a card with an unparseable competition or an unresolved side (which
