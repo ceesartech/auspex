@@ -36,6 +36,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -2202,6 +2203,41 @@ def _reverse(w, archive: Path):
                     (json.dumps(line["row"]),),
                 )
     w.conn.commit()
+
+
+def _documented_reinsert() -> str:
+    """The re-insert statement as OPERATIONS.md, "The archive, and reversing a run", prints it (step 2)."""
+    text = (REPO / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = text[text.index("### The archive, and reversing a run") :]
+    found = re.search(r"`(INSERT INTO <table> SELECT \* FROM jsonb_populate_record\(.*?\))`", section, re.S)
+    assert found, "the runbook no longer prints the re-insert statement"
+    return " ".join(found.group(1).split())
+
+
+def test_the_documented_reinsert_statement_survives_an_apostrophe(w):
+    """The runbook's statement, filled in by text substitution and sent as it stands (no driver parameters), for
+    an archive of a real run whose rows hold a single quote. With the row json in a '...' literal the first such
+    row was a syntax error, and psql swallowed what followed it."""
+    (d,) = w.drop(("Al", "Bo", "111"))
+    w.prediction(d)
+    w.odds(d, 2)
+    w.snapshots(d, 2)
+    w.features(d)
+    w.exec("UPDATE odds SET bookmaker = %s WHERE id = (SELECT min(id::text)::uuid FROM odds)", "Paddy's Book")
+    w.exec("UPDATE matches SET venue = %s WHERE id = %s", "Bojangles' Coliseum", d)
+    w.age(d)
+    before = w.fingerprint()
+    out = w.run(apply=True)
+    assert out.code == 0 and (out.deleted, out.retired) == (1, 0) and w.match(d) is None
+    lines = read_archive(out.archive)
+    assert sum("'" in json.dumps(line["row"]) for line in lines) == 2
+    template = _documented_reinsert()
+    with w.cur() as cur:
+        for line in lines:
+            row_json = json.dumps(line["row"], ensure_ascii=False)
+            cur.execute(template.replace("<table>", line["table"]).replace("<row json>", row_json))
+    w.conn.commit()
+    assert w.fingerprint() == before
 
 
 def _without(fingerprint: str, row_id: str, column: str) -> list:

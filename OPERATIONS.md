@@ -675,16 +675,37 @@ verified backup and operator approval, as any other:
    apply" back and wait for the deploy). A restored row is exactly the row the
    tool wrote: the next apply deletes a re-inserted row again at once, and
    labels an un-retired one again after one night of backup soak.
-2. A **DELETE**: re-insert each line in file order, every row with its own id
-   (`<table>` is the line's `table`, `<row json>` its `row`):
+2. A **DELETE**: re-insert, in file order, the `matches` lines whose `action`
+   is `DELETE` and every line without an `action` (the rows below them); skip
+   the `RETIRE` lines, which are step 3. Every row keeps its own id (`<table>`
+   is the line's `table`, `<row json>` its `row`):
    `INSERT INTO <table> SELECT * FROM jsonb_populate_record(NULL::<table>,
-   '<row json>'::jsonb)`. The `matches` row needs both fighter (`teams`) rows.
-   This tool never deletes one, but `scripts/ops/mma_orphan_cleanup.sh` deletes
-   bout-less fighter rows: if a fighter of the row is gone, re-insert that
-   `teams` row first, from that wrapper's own archive
-   (`mma_orphan_cleanup_apply_<stamp>.jsonl.gz`, same directory).
-3. A **RETIRE**: `UPDATE matches SET status = '<the archived row's status>',
-   metadata = metadata - 'orphan_of' - 'orphan_note' WHERE id = '<id>'`.
+   $row$<row json>$row$::jsonb)`. The dollar quoting is needed: a row holding
+   a single quote (a venue, a bookmaker) ends a `'...'` literal early, and psql
+   then swallows the statements after it. The `matches` row needs both fighter
+   (`teams`) rows. This tool never deletes one, but
+   `scripts/ops/mma_orphan_cleanup.sh` deletes bout-less fighter rows: if a
+   fighter of the row is gone, re-insert that `teams` row first, from that
+   wrapper's own archive (`mma_orphan_cleanup_apply_<stamp>.jsonl.gz`, same
+   directory).
+3. A **RETIRE** (the `matches` lines whose `action` is `RETIRE`): `UPDATE
+   matches SET status = '<the archived row's status>', metadata = metadata -
+   'orphan_of' - 'orphan_note' WHERE id = '<id>'`.
+
+   Write the statements of steps 2 and 3 to ONE file, each ending in `;`, one
+   per archive line (through a shell heredoc only as `<<'SQLEOF'`: unquoted, the
+   shell eats the `$row$`), and run it as one transaction that stops at the
+   first error (without the two flags psql goes on past an error, commits the
+   rest and still exits 0):
+
+   ```bash
+   docker compose cp /tmp/reverse.sql postgres:/tmp/reverse.sql
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 --single-transaction -f /tmp/reverse.sql'; echo "exit $?"
+   ```
+
+   Want `exit 0` and one `INSERT 0 1` or `UPDATE 1` per archive line. Exit 3:
+   an error, and nothing was written. An `UPDATE 0` is not an error to psql:
+   the retired row is no longer there.
 4. **To keep the row**, add it to the ack list (above) under the reason the run
    wrote it for — `dropped_from_card` for a reversed DELETE, `pinned_duplicate`
    for a reversed RETIRE, with the evidence; commit that, and see the row in
