@@ -550,8 +550,17 @@ A DAG that fails to import raises no alert, and a paused one reports nothing:
 
 ```bash
 docker compose exec -T airflow-scheduler airflow dags list-import-errors -o json   # want: []
-docker compose exec -T airflow-scheduler airflow dags details mma_stale_bout_cleanup -o json   # want: "is_paused": false
+docker compose exec -T airflow-scheduler airflow dags details mma_stale_bout_cleanup -o json   # want: "is_paused": "False" (a string, as Airflow 3.3 prints it)
 docker compose exec -T airflow-scheduler airflow dags list-runs mma_stale_bout_cleanup -o json
+```
+
+To pause and unpause it (the steps below that say to pause the DAG). The table
+each command prints shows the state **before** the change, so re-read `dags
+details` afterwards: `"is_paused": "True"` once paused, `"False"` once unpaused.
+
+```bash
+docker compose exec -T airflow-scheduler airflow dags pause -y mma_stale_bout_cleanup
+docker compose exec -T airflow-scheduler airflow dags unpause -y mma_stale_bout_cleanup
 ```
 
 ### Resolving an anomaly

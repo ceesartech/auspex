@@ -193,6 +193,24 @@ def test_the_docs_say_what_a_failing_backup_check_looks_like_in_report_only_mode
     assert "BACKUP would refuse" in (REPO / "OPERATIONS.md").read_text(encoding="utf-8")
 
 
+def _check_it_ran() -> str:
+    text = (REPO / "OPERATIONS.md").read_text(encoding="utf-8")
+    start = text.index("### Check it ran")
+    return text[start : text.index("\n### ", start + 1)]
+
+
+def test_the_runbook_names_the_is_paused_value_airflow_33_prints():
+    body = _check_it_ran()
+    assert '"is_paused": false' not in body  # the CLI prints every scalar as a string
+    assert '"is_paused": "False"' in body
+
+
+def test_the_runbook_gives_the_pause_and_unpause_commands():
+    body = _check_it_ran()
+    for verb in ("pause", "unpause"):
+        assert f"docker compose exec -T airflow-scheduler airflow dags {verb} -y mma_stale_bout_cleanup" in body
+
+
 def test_the_timeouts_nest(cleanup):
     execution_timeout = the_task(cleanup).kwargs["execution_timeout"]
     assert isinstance(execution_timeout, timedelta) and execution_timeout == timedelta(minutes=10)
