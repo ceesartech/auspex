@@ -865,6 +865,37 @@ def test_an_ack_list_that_is_not_utf8_csv_is_refused_as_a_malformed_list(tmp_pat
     assert why in str(caught.value) and str(p) in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [f'{ROW},cancel_unproven,"ESPN card checked', f'{HOME},dropped_from_card,"reversed by hand, keep"'],
+        [f'{ROW},cancel_unproven,"ESPN card checked', f"{HOME},dropped_from_card,reversed by hand"],
+        [f'{ROW},cancel_unproven,"ESPN card checked', f'{HOME},dropped_from_card,"'],
+        [f'{ROW},cancel_unproven,"ESPN card checked"x', f"{HOME},dropped_from_card,reversed by hand"],
+        [f'{ROW},cancel_unproven,checked,"a comma outside quotes', f'{HOME},dropped_from_card,"'],
+    ],
+    ids=[
+        "closed by the next row's quote",
+        "open to the end of the file",
+        "closed at a row end",
+        "text after a quote",
+        "in a column past the last",
+    ],
+)
+def test_an_unclosed_quote_never_swallows_the_next_listed_row(tmp_path, rows):
+    # Read leniently, the next row becomes part of this row's evidence: a row listed to be kept is then not listed at
+    # all, and the next apply deletes it.
+    p = _acks(tmp_path, *rows)
+    with pytest.raises(msc.AckListError, match="one row per line"):
+        msc.load_acks(p)
+
+
+def test_a_quote_inside_the_evidence_still_loads(tmp_path):
+    quoted = f'{ROW},cancel_unproven,"ESPN says ""Canceled"", reviewed"'
+    p = _acks(tmp_path, quoted, f'{HOME},dropped_from_card,a "b" c')
+    assert [a.evidence for a in msc.load_acks(p).values()] == ['ESPN says "Canceled", reviewed', 'a "b" c']
+
+
 def test_a_person_can_hold_a_write_through_the_ack_list_under_the_reason_the_row_line_prints(tmp_path):
     p = _acks(tmp_path, f"{ROW},dropped_from_card,the 11-29 delete was reversed by hand: keep the row")
     acks = msc.load_acks(p)

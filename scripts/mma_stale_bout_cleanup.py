@@ -633,17 +633,26 @@ def load_acks(path: Path) -> dict[str, Ack]:
     OSError): the run then exits 1 before it reads the database."""
     try:
         with path.open(newline="", encoding="utf-8-sig") as fh:
-            reader = csv.DictReader(line for line in fh if not line.startswith("#"))
+            # strict, and no line break inside a field: read leniently, a quote left open swallows the next row
+            # into this row's evidence, and a row listed to be kept is silently not listed
+            reader = csv.DictReader((line for line in fh if not line.startswith("#")), strict=True)
             missing = [f for f in ACK_FIELDS if f not in (reader.fieldnames or [])]
             if missing:
                 raise AckListError(f"{path}: missing column(s) {', '.join(missing)}")
-            rows = [{k: (v or "").strip() for k, v in r.items() if k is not None} for r in reader]
+            rows = list(reader)
     except (UnicodeError, csv.Error) as e:
         raise AckListError(
             f"{path}: not a UTF-8 CSV file ({type(e).__name__}: {e}) — save it as UTF-8, one row per line"
         ) from e
     out: dict[str, Ack] = {}
-    for n, r in enumerate(rows, start=1):
+    for n, raw in enumerate(rows, start=1):
+        # DictReader files the fields past the last column under None, as a list
+        fields = [v or "" for k, v in raw.items() if k is not None] + list(raw.get(None) or [])
+        if any("\n" in v or "\r" in v for v in fields):
+            raise AckListError(
+                f"{path}: data row {n}: a line break inside a field (an unclosed quote?): one row per line"
+            )
+        r = {k: (v or "").strip() for k, v in raw.items() if k is not None}
         empty = [f for f in ACK_FIELDS if not r.get(f)]
         if empty:
             raise AckListError(f"{path}: data row {n}: empty {', '.join(empty)} — only reviewed rows with evidence")
