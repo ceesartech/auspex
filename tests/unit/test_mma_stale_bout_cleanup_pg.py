@@ -1318,6 +1318,8 @@ def test_the_dry_run_writes_nothing_and_reads_in_a_read_only_transaction(w, monk
     with w.cur() as cur:  # SET LOCAL: nothing of either timeout outlives the tool's transactions
         cur.execute("SHOW lock_timeout")
         assert cur.fetchone()["lock_timeout"] == "0"
+        cur.execute("SHOW statement_timeout")
+        assert cur.fetchone()["statement_timeout"] == "0"
     w.conn.rollback()
 
 
@@ -1358,6 +1360,7 @@ def test_a_statement_that_runs_past_the_statement_timeout_ends_the_plan_read(w, 
     out = w.run()
     assert time.monotonic() - started < 4
     assert out.code == 1 and out.cause.startswith("reading the plan failed: canceling statement due to statement")
+    assert "the database is busy" in out.cause and "the next run retries" in out.cause
     assert w.one("SELECT 1 AS ok")["ok"] == 1  # rolled back: the connection is not left in a failed transaction
 
 
