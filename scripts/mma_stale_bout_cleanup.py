@@ -270,7 +270,11 @@ REMEDIES: dict[str, str] = {
         "fetch_upcoming logs"
     ),
     "ambiguous_twin": f"several finished rows for this pairing disagree or tie: {_ACK}",
-    "pair_row_nearby": f"one bout on two rows: merge_mma_fighters.py with a reviewed fold, or {_ACK}",
+    "pair_row_nearby": (
+        "one bout on two rows: if the other row is finished, merge_mma_fighters.py with a reviewed fold (it folds "
+        "only into a finished row); if not, a person removes one of the two in a reviewed write; a real second "
+        f"bout: {_ACK}"
+    ),
     "scheduled_no_result": _BACKFILL_OR_ACK,
     "redrawn_unproven": _BACKFILL_OR_ACK,
     "cancel_unproven": f"cancelled without ESPN's dropped-from-card proof: {_ACK}",

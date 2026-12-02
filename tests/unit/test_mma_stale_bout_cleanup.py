@@ -566,7 +566,13 @@ def test_the_remedies_the_design_names():
         "if the card was read and the row does not change, review, then add it to the ack list"
     )
     assert "compute_features_mma.py --all-finished --force" in r["scheduled_no_result"]  # what the MMA wrapper runs
-    assert r["pair_row_nearby"].startswith("one bout on two rows: merge_mma_fighters.py with a reviewed fold")
+    # merge_mma_fighters.py folds only into a finished row: the sentence must not send a person there for two rows
+    # of which neither is
+    assert r["pair_row_nearby"] == (
+        "one bout on two rows: if the other row is finished, merge_mma_fighters.py with a reviewed fold (it folds "
+        "only into a finished row); if not, a person removes one of the two in a reviewed write; a real second "
+        f"bout: {msc._ACK}"
+    )
     for part in ("repair_fixture_orphans.py --sport mma dry run", "--expect-rows", "merge_delete", "--hold-list"):
         assert part in r["unpinned_duplicate"]
     assert "grade_completed_matches.py --match-id <twin>" in r["unpinned_duplicate"]
