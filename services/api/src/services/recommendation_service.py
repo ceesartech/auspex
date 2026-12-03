@@ -298,12 +298,18 @@ class RecommendationService:
         if len(results) < min_legs:
             raise ValueError(f"Not enough qualifying recommendations. Found {len(results)}, need {min_legs}.")
 
-        # Select legs optimizing for total odds within range
+        # Select legs optimizing for total odds within range while enforcing
+        # one leg per match_id (correlated same-match legs invalidate independence).
         selected_legs: List = []
+        seen_match_ids: set = set()
         total_odds = 1.0
         combined_prob = 1.0
 
         for row in results:
+            match_key = str(row.match_id) if getattr(row, "match_id", None) is not None else None
+            if match_key is not None and match_key in seen_match_ids:
+                continue
+
             leg_odds = float(row.odds_at_recommendation)
             new_total = total_odds * leg_odds
 
@@ -311,6 +317,8 @@ class RecommendationService:
                 break
 
             selected_legs.append(row)
+            if match_key is not None:
+                seen_match_ids.add(match_key)
             total_odds = new_total
             combined_prob *= float(row.model_confidence)
 
@@ -320,13 +328,15 @@ class RecommendationService:
         if len(selected_legs) < min_legs:
             raise ValueError(f"Could not build accumulator within odds range. " f"Best total odds: {total_odds:.2f}")
 
-        # Calculate Kelly criterion for accumulator
+        # Calculate Kelly criterion for accumulator, bounded by the global
+        # 2.5% MAX_STAKE_FRACTION cap shared with scripts/rec_gating.py.
         ev = combined_prob * total_odds - 1
-        kelly_stake = max(0, ev / (total_odds - 1)) if total_odds > 1 else 0
+        kelly_stake = max(0.0, ev / (total_odds - 1)) if total_odds > 1 else 0.0
+        capped_fraction = min(kelly_stake * 0.25, 0.025)
 
         # Get user bankroll preference for stake calculation
         bankroll = self._get_user_bankroll()
-        recommended_stake = round(bankroll * kelly_stake * 0.25, 2)  # Quarter Kelly
+        recommended_stake = round(bankroll * capped_fraction, 2)
 
         # Create accumulator in database
         acc_id = self._create_accumulator(selected_legs, total_odds, recommended_stake, combined_prob, ev)

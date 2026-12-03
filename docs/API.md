@@ -456,6 +456,84 @@ ws://localhost:8000/ws/odds?token=<jwt>
 
 ---
 
+## Decisions Engine
+
+Deterministic betting policy evaluation, portfolio sizing, what-if gate replay,
+and immutable audit ledger queries backed by `scripts/rec_gating.py`.
+
+### Inspect active gates
+
+```
+GET /api/v1/decisions/gates?sport=soccer&include_recent_counts=true&days=7
+Authorization: Bearer <token>
+```
+
+Returns `policy_version` (SHA-256 fingerprint of active `rec_gating` rules),
+global policy constants (`max_stake_fraction`, `max_odds_age_hours`,
+`min_consensus_books`), per-stream `GATES`, `SPORT_DEFAULTS`, and recent
+`bet_decisions` counts by reject reason.
+
+### Evaluate a single candidate bet
+
+```
+POST /api/v1/decisions/evaluate
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "candidate": {
+    "sport": "soccer",
+    "bet_type": "1x2",
+    "selection": "home",
+    "odds_decimal": 2.20,
+    "model_prob": 0.52,
+    "market_consensus_prob": 0.47,
+    "odds_age_hours": 1.5
+  },
+  "record": false
+}
+```
+
+Returns `"decision"` (`"bet"` or `"pass"`), ordered per-rule `checks`,
+`reject_reason`, EV, edge gap, quarter-Kelly stake bounded by
+`MAX_STAKE_FRACTION`, `policy_version`, and optional `decision_id` when
+`record=true`.
+
+### Evaluate a portfolio slate
+
+```
+POST /api/v1/decisions/portfolio
+Authorization: Bearer <token>
+```
+
+Evaluates a batch of candidates, ranks passing picks by EV descending, enforces
+one leg per `match_id` (unless `allow_same_match=true`), caps per-match,
+per-sport, and total daily exposure, and optionally computes an accumulator
+summary bounded by `MAX_STAKE_FRACTION`.
+
+### What-if policy simulation
+
+```
+POST /api/v1/decisions/simulate
+Authorization: Bearer <token>
+```
+
+Pure read-only replay comparing baseline `rec_gating` rules against an
+`override` payload (`enabled`, `max_odds`, `max_ev`, `max_gap`, `min_ev`,
+`max_odds_age_hours`, `max_stake_fraction`, `kelly_multiplier`). Computes
+settled PnL and ROI when candidates include `actual_outcome`.
+
+### Query the immutable decision ledger
+
+```
+GET /api/v1/decisions/ledger?sport=soccer&decision=pass&limit=100
+Authorization: Bearer <token>
+```
+
+Reads append-only audit rows from `bet_decisions` (migration `028_bet_decisions_ledger.sql`).
+
+---
+
 ## Error Responses
 
 All errors follow RFC 7807:

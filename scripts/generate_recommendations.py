@@ -43,6 +43,7 @@ from psycopg2.extras import RealDictCursor
 # idiom as grade_completed_matches.py -> grading_outcomes.py).
 sys.path.insert(0, os.path.dirname(__file__))
 
+import decision_ledger  # noqa: E402
 import rec_gating  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s - %(message)s")
@@ -461,6 +462,21 @@ def recommend_for_match(
         age_hours = odds_age_hours(row)
         if is_stale_odds(age_hours, max_odds_age_hours):
             suppressed[STALE_ODDS_REASON] = suppressed.get(STALE_ODDS_REASON, 0) + 1
+            decision_ledger.record_decision(
+                cur,
+                source="batch_generator",
+                sport="soccer",
+                bet_type=market_type,
+                selection=row["selection"],
+                decision="pass",
+                match_id=match_id,
+                prediction_id=preds[ptype]["prediction_id"],
+                bookmaker=row.get("bookmaker"),
+                odds_decimal=odds_decimal,
+                odds_age_hours=age_hours,
+                reject_reason=STALE_ODDS_REASON,
+                bankroll_snapshot=bankroll,
+            )
             continue
         line = float(row["line"]) if row["line"] is not None else None
 
@@ -497,6 +513,24 @@ def recommend_for_match(
             # reasons don't, so prefix those with the market they fired on.
             key = reason if str(reason).startswith("stream_disabled") else f"{market_type}:{reason}"
             suppressed[key] = suppressed.get(key, 0) + 1
+            decision_ledger.record_decision(
+                cur,
+                source="batch_generator",
+                sport="soccer",
+                bet_type=market_type,
+                selection=display_selection(market_type, row["selection"], line),
+                decision="pass",
+                match_id=match_id,
+                prediction_id=preds[ptype]["prediction_id"],
+                bookmaker=row.get("bookmaker"),
+                model_prob=p_raw,
+                market_consensus_prob=market_prob,
+                odds_decimal=odds_decimal,
+                odds_age_hours=age_hours,
+                expected_value=round(ev, 6),
+                reject_reason=str(reason),
+                bankroll_snapshot=bankroll,
+            )
             continue
 
         f = kelly_fraction(p_kelly, odds_decimal)
@@ -536,6 +570,25 @@ def recommend_for_match(
                 # audited without re-deriving which quote was used.
                 "risk": json.dumps(with_odds_age(_risk_factors(p_raw, odds_decimal), age_hours)),
             },
+        )
+        decision_ledger.record_decision(
+            cur,
+            source="batch_generator",
+            sport="soccer",
+            bet_type=market_type,
+            selection=sel,
+            decision="bet",
+            match_id=match_id,
+            prediction_id=preds[ptype]["prediction_id"],
+            bookmaker=row.get("bookmaker"),
+            model_prob=p_raw,
+            market_consensus_prob=market_prob,
+            odds_decimal=odds_decimal,
+            odds_age_hours=age_hours,
+            expected_value=round(ev, 6),
+            kelly_fraction=round(rec_stake / bankroll, 6) if bankroll > 0 else 0.0,
+            recommended_stake=rec_stake,
+            bankroll_snapshot=bankroll,
         )
         written += 1
     return written, suppressed
