@@ -77,6 +77,7 @@ class FakeCursor:
         self.one = one
         self.statements: list[tuple[str, object]] = []
         self.inserts: list[dict] = []
+        self.decision_inserts: list[dict] = []
         self.deletes: list[tuple[str, object]] = []
         self._last = ""
 
@@ -84,7 +85,9 @@ class FakeCursor:
     def execute(self, sql, params=None):
         self.statements.append((sql, params))
         self._last = sql
-        if "INSERT INTO" in sql:
+        if "INSERT INTO bet_decisions" in sql:
+            self.decision_inserts.append(params)
+        elif "INSERT INTO" in sql:
             self.inserts.append(params)
         if "DELETE FROM" in sql:
             self.deletes.append((sql, params))
