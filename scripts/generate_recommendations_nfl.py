@@ -39,6 +39,7 @@ from psycopg2.extras import RealDictCursor
 # Reuse the math helpers from the soccer engine — same Kelly + EV formulas.
 sys.path.insert(0, os.path.dirname(__file__))
 
+import decision_ledger  # noqa: E402
 import rec_gating  # noqa: E402
 from generate_recommendations import (  # noqa: E402
     FRESH_FIRST_ORDER_SQL,
@@ -337,6 +338,21 @@ def recommend_for_match(
             age_hours = odds_age_hours(offer)
             if is_stale_odds(age_hours, max_odds_age_hours):
                 suppressed[STALE_ODDS_REASON] = suppressed.get(STALE_ODDS_REASON, 0) + 1
+                decision_ledger.record_decision(
+                    cur,
+                    source="batch_generator",
+                    sport=SPORT,
+                    bet_type=market,
+                    selection=_selection_with_line(market, selection, offer.get("line")),
+                    decision="pass",
+                    match_id=match_id,
+                    prediction_id=pred["prediction_id"],
+                    bookmaker=offer.get("bookmaker"),
+                    odds_decimal=float(offer["odds_decimal"]),
+                    odds_age_hours=age_hours,
+                    reject_reason=STALE_ODDS_REASON,
+                    bankroll_snapshot=bankroll,
+                )
                 continue
             raw_prob = float(probs.get(selection, 0.0))
             if raw_prob < prob_floor:
@@ -359,6 +375,24 @@ def recommend_for_match(
             if not ok:
                 key = reason or "gated"
                 suppressed[key] = suppressed.get(key, 0) + 1
+                decision_ledger.record_decision(
+                    cur,
+                    source="batch_generator",
+                    sport=SPORT,
+                    bet_type=market,
+                    selection=_selection_with_line(market, selection, offer.get("line")),
+                    decision="pass",
+                    match_id=match_id,
+                    prediction_id=pred["prediction_id"],
+                    bookmaker=offer.get("bookmaker"),
+                    model_prob=raw_prob,
+                    market_consensus_prob=market_prob,
+                    odds_decimal=odds_decimal,
+                    odds_age_hours=age_hours,
+                    expected_value=round(ev, 6),
+                    reject_reason=str(key),
+                    bankroll_snapshot=bankroll,
+                )
                 continue
             k = kelly_fraction(prob, odds_decimal)
             stake = rec_gating.cap_stake(bankroll * k * KELLY_FRACTION, bankroll)
@@ -390,6 +424,25 @@ def recommend_for_match(
                 "risk": json.dumps(with_odds_age(_risk_factors(prob, odds_decimal), age_hours)),
             }
             insert_recommendation(cur, rec)
+            decision_ledger.record_decision(
+                cur,
+                source="batch_generator",
+                sport=SPORT,
+                bet_type=market,
+                selection=display_sel,
+                decision="bet",
+                match_id=match_id,
+                prediction_id=pred["prediction_id"],
+                bookmaker=offer.get("bookmaker"),
+                model_prob=raw_prob,
+                market_consensus_prob=market_prob,
+                odds_decimal=odds_decimal,
+                odds_age_hours=age_hours,
+                expected_value=round(ev, 6),
+                kelly_fraction=round(stake / bankroll, 6) if bankroll > 0 else 0.0,
+                recommended_stake=stake,
+                bankroll_snapshot=bankroll,
+            )
             inserted += 1
 
     return inserted

@@ -55,6 +55,7 @@ from psycopg2.extras import RealDictCursor
 # Reuse the EV/Kelly + bankroll helpers from the soccer engine. Same
 # math; horse racing doesn't need a different formulation.
 sys.path.insert(0, os.path.dirname(__file__))
+import decision_ledger  # noqa: E402
 import rec_gating  # noqa: E402
 from generate_recommendations import (  # noqa: E402
     MAX_ODDS_AGE_HOURS,
@@ -568,6 +569,27 @@ def recommend_for_race(
             )
         elif is_stale_odds(age_hours, max_odds_age_hours):
             counts[STALE_ODDS_REASON] = counts.get(STALE_ODDS_REASON, 0) + 1
+            decision_ledger.record_decision(
+                cur,
+                source="batch_generator",
+                sport="horse_racing",
+                bet_type="win",
+                selection=cand["horse_name"],
+                decision="pass",
+                match_id=None,
+                prediction_id=cand["prediction_id"],
+                bookmaker=best.get("bookmaker"),
+                model_prob=prob,
+                odds_decimal=odds_decimal,
+                odds_age_hours=age_hours,
+                reject_reason=STALE_ODDS_REASON,
+                bankroll_snapshot=bankroll,
+                context={
+                    "race_id": str(race_id),
+                    "entrant_id": str(cand["entrant_id"]),
+                    "runner_count": runner_count,
+                },
+            )
             continue
         ev = expected_value(prob, odds_decimal)
         if ev < ev_threshold:
@@ -592,8 +614,52 @@ def recommend_for_race(
         win_allowed = allowed and runner_count not in SUPPRESSED_WIN_FIELD_SIZES
         if not allowed:
             _suppress("win", reason)
+            decision_ledger.record_decision(
+                cur,
+                source="batch_generator",
+                sport="horse_racing",
+                bet_type="win",
+                selection=cand["horse_name"],
+                decision="pass",
+                match_id=None,
+                prediction_id=cand["prediction_id"],
+                bookmaker=best.get("bookmaker"),
+                model_prob=prob,
+                odds_decimal=odds_decimal,
+                odds_age_hours=age_hours,
+                expected_value=round(ev, 6),
+                reject_reason=str(reason),
+                bankroll_snapshot=bankroll,
+                context={
+                    "race_id": str(race_id),
+                    "entrant_id": str(cand["entrant_id"]),
+                    "runner_count": runner_count,
+                },
+            )
         elif not win_allowed:
             counts[SUPPRESSED_WIN_FIELD_REASON] = counts.get(SUPPRESSED_WIN_FIELD_REASON, 0) + 1
+            decision_ledger.record_decision(
+                cur,
+                source="batch_generator",
+                sport="horse_racing",
+                bet_type="win",
+                selection=cand["horse_name"],
+                decision="pass",
+                match_id=None,
+                prediction_id=cand["prediction_id"],
+                bookmaker=best.get("bookmaker"),
+                model_prob=prob,
+                odds_decimal=odds_decimal,
+                odds_age_hours=age_hours,
+                expected_value=round(ev, 6),
+                reject_reason=SUPPRESSED_WIN_FIELD_REASON,
+                bankroll_snapshot=bankroll,
+                context={
+                    "race_id": str(race_id),
+                    "entrant_id": str(cand["entrant_id"]),
+                    "runner_count": runner_count,
+                },
+            )
 
         k = kelly_fraction(prob, odds_decimal)
         uncapped_stake = round(bankroll * k * KELLY_FRACTION, 2)
@@ -637,6 +703,29 @@ def recommend_for_race(
         }
         if win_allowed:
             insert_recommendation(cur, rec)
+            decision_ledger.record_decision(
+                cur,
+                source="batch_generator",
+                sport="horse_racing",
+                bet_type="win",
+                selection=cand["horse_name"],
+                decision="bet",
+                match_id=None,
+                prediction_id=cand["prediction_id"],
+                bookmaker=best.get("bookmaker"),
+                model_prob=prob,
+                odds_decimal=odds_decimal,
+                odds_age_hours=age_hours,
+                expected_value=round(ev, 6),
+                kelly_fraction=round(stake / bankroll, 6) if bankroll > 0 else 0.0,
+                recommended_stake=stake,
+                bankroll_snapshot=bankroll,
+                context={
+                    "race_id": str(race_id),
+                    "entrant_id": str(cand["entrant_id"]),
+                    "runner_count": runner_count,
+                },
+            )
             alerts.append(
                 horse_racing_alert(
                     track_name=race["track_name"],
@@ -673,6 +762,28 @@ def recommend_for_race(
                 )
                 if not place_allowed:
                     _suppress("place", place_reason)
+                    decision_ledger.record_decision(
+                        cur,
+                        source="batch_generator",
+                        sport="horse_racing",
+                        bet_type="place",
+                        selection=cand["horse_name"],
+                        decision="pass",
+                        match_id=None,
+                        prediction_id=cand["prediction_id"],
+                        bookmaker=best.get("bookmaker"),
+                        model_prob=p_place,
+                        odds_decimal=place_odds,
+                        odds_age_hours=age_hours,
+                        expected_value=round(ev_place, 6),
+                        reject_reason=str(place_reason),
+                        bankroll_snapshot=bankroll,
+                        context={
+                            "race_id": str(race_id),
+                            "entrant_id": str(cand["entrant_id"]),
+                            "runner_count": runner_count,
+                        },
+                    )
                 k_place = kelly_fraction(p_place, place_odds)
                 uncapped_place = round(bankroll * k_place * KELLY_FRACTION, 2)
                 stake_place = rec_gating.cap_stake(bankroll * k_place * KELLY_FRACTION, bankroll)
@@ -704,6 +815,29 @@ def recommend_for_race(
                                 f"stake ${stake_place:.2f}.{place_capped_note}"
                             ),
                             "risk": json.dumps(with_odds_age(_risk_factors(prob, odds_decimal, field_size), age_hours)),
+                        },
+                    )
+                    decision_ledger.record_decision(
+                        cur,
+                        source="batch_generator",
+                        sport="horse_racing",
+                        bet_type="place",
+                        selection=cand["horse_name"],
+                        decision="bet",
+                        match_id=None,
+                        prediction_id=cand["prediction_id"],
+                        bookmaker=best.get("bookmaker"),
+                        model_prob=p_place,
+                        odds_decimal=place_odds,
+                        odds_age_hours=age_hours,
+                        expected_value=round(ev_place, 6),
+                        kelly_fraction=round(stake_place / bankroll, 6) if bankroll > 0 else 0.0,
+                        recommended_stake=stake_place,
+                        bankroll_snapshot=bankroll,
+                        context={
+                            "race_id": str(race_id),
+                            "entrant_id": str(cand["entrant_id"]),
+                            "runner_count": runner_count,
                         },
                     )
 
