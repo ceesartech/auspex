@@ -2387,7 +2387,7 @@ with the growth-rate driver (WAL) eliminated.
 > human; it never edits serving constants.
 > (8) **Disk**: new daily `disk_maintenance` task `prune_bet_decisions`
 > (dry-run by default in the script; the DAG runs `--apply`) keeps `pass`
-> ledger rows 180 days and `bet` rows forever; migration 029's partial index
+> ledger rows 90 days and `bet` rows forever; migration 029's partial index
 > keeps the prune scan off the whole ledger.
 > **Verification:** api suite 217 passed / 19 skipped; data-ingestion unit 52
 > passed; the focused root suites for the touched scripts/tests pass (260

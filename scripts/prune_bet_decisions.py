@@ -9,9 +9,12 @@ unbounded writer on this VM is a real risk, not a theoretical one.
 Policy (deliberately conservative):
   * `decision='bet'` rows are the money-path audit and are KEPT FOREVER by
     default (`--bet-retention-days 0`).
-  * `decision='pass'` rows are kept 180 days. That still covers every
-    investigation window the monitor and the gate-replay tooling use, and the
-    row is only a refusal record, not a settled wager.
+  * `decision='pass'` rows are kept 90 days. That still covers the API's
+    maximum recent-count window (90 days), the 60-90 day CLV/market-gating
+    readout, and every investigation window the monitor uses. The row is only
+    a refusal record, not a settled wager. (Measured prod growth on
+    2026-12-06: 88k rows in 2 days, 74k of them pass, so 180 days would retain
+    ~8M rows; 90 days halves that.)
   * A run is a DRY RUN unless `--apply` is passed. Every batch is committed
     separately, so a timeout cannot hold a long lock or lose the counts.
 
@@ -35,7 +38,7 @@ logger = logging.getLogger("prune_bet_decisions")
 
 MIN_PASS_RETENTION_DAYS = 30
 MIN_BET_RETENTION_DAYS = 90
-DEFAULT_PASS_RETENTION_DAYS = 180
+DEFAULT_PASS_RETENTION_DAYS = 90
 DEFAULT_BATCH_SIZE = 5_000
 
 _COUNT_SQL = """

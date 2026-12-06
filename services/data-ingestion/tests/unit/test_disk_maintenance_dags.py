@@ -144,7 +144,7 @@ def test_image_task_runs_the_script_with_flags_it_accepts(disk):
 def test_ledger_prune_task_runs_the_script_with_flags_it_accepts(disk):
     cmd = tasks(disk)["prune_bet_decisions"].bash_command
     assert "prune_bet_decisions.py --apply" in cmd
-    assert "--pass-retention-days 180" in cmd
+    assert "--pass-retention-days 90" in cmd
     source = (REPO / "scripts" / "prune_bet_decisions.py").read_text()
     for flag in {tok for tok in cmd.split() if tok.startswith("--")}:
         assert f'"{flag}"' in source, flag
@@ -153,8 +153,8 @@ def test_ledger_prune_task_runs_the_script_with_flags_it_accepts(disk):
     sys.modules[spec.name] = mod
     try:
         spec.loader.exec_module(mod)
-        args = mod.parse_args(["--apply", "--pass-retention-days", "180"])
-        assert args.apply is True and args.pass_retention_days == 180
+        args = mod.parse_args(["--apply", "--pass-retention-days", "90"])
+        assert args.apply is True and args.pass_retention_days == 90
         assert args.bet_retention_days == 0  # accepted-bet audit kept forever
     finally:
         sys.modules.pop(spec.name, None)

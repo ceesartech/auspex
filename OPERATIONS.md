@@ -352,7 +352,7 @@ Measured read-only on 2026-11-02 at ~23:40Z, after the one-off clean-up below.
 | Models (`/opt/auspex/models`) | 0.5 GB | `modal-incoming/` +~18 MB per weekly retrain | none | +~1 GB/year |
 | Swapfile, OS, `/usr`, `/boot`, other `/var` | ~7 GB | — | fixed | ~7 GB |
 | Airflow metadata rows | inside Postgres | ~1,500 task runs/day | monthly `airflow_db_maintenance`: `airflow db clean` of rows older than 90 days | — |
-| `bet_decisions` audit rows | inside Postgres | one row per refused/accepted candidate per 15-minute generator tick (unbounded writer) | daily `disk_maintenance` → `prune_bet_decisions`: `pass` rows older than 180 days are deleted in committed batches, `bet` rows are kept forever (`scripts/prune_bet_decisions.py`) | bounded pass rows + permanent bet audit |
+| `bet_decisions` audit rows | inside Postgres | one row per refused/accepted candidate per 15-minute generator tick (unbounded writer) | daily `disk_maintenance` → `prune_bet_decisions`: `pass` rows older than 90 days are deleted in committed batches, `bet` rows are kept forever (`scripts/prune_bet_decisions.py`) | bounded pass rows + permanent bet audit |
 
 Sizes are as `du -h` / `df -h` print them (G = GiB).
 

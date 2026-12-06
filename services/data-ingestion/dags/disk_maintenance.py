@@ -46,7 +46,7 @@ TASK_LOG_RETENTION_DAYS = 14
 KEEP_DEPLOYS = 3
 IMAGE_GRACE_HOURS = 24
 # Rejected-decision audit rows; accepted-bet rows are kept forever.
-PASS_RETENTION_DAYS = 180
+PASS_RETENTION_DAYS = 90
 DOCKER_EXEC = "docker compose -f /opt/auspex/docker-compose.yml exec -T api"
 
 
