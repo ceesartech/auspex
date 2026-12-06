@@ -2338,7 +2338,7 @@ with the growth-rate driver (WAL) eliminated.
 > medium findings fixed before commit).
 
 > **Update (2026-12-06): correctness/perf pass over the betting + lottery
-> serve paths (shipped 2026-12-06; no prod write yet).** Found and fixed defects that
+> serve paths (shipped 2026-12-06 as `0bdbc8d` + `b07b761`; deployed).** Found and fixed defects that
 > are independent of the closed model levers:
 > (1) **Soccer generator scope**: `generate_recommendations.py` scanned every
 > scheduled match of every sport and its `delete_pending` had no bet_type
@@ -2398,10 +2398,18 @@ with the growth-rate driver (WAL) eliminated.
 > **Operator step before/with deploy:** apply
 > `services/data-ingestion/db/migrations/029_serving_path_indexes.sql` (the
 > deploy does not apply prod migrations; the code works without the indexes,
-> just slower). **Still open:** `REQUIRE_STRONG_JWT_SECRET` stays false until
-> the deploy .env is confirmed to have a real JWT secret; prod verification of
-> each fix (distinct soccer probabilities, lottery target date, celery worker
-> health, first ledger prune) is pending deploy.
+> just slower). **Applied on prod 2026-12-06 10:22Z:** the three indexes exist
+> (odds best-price 246 MB, predictions 15 MB, pass-ledger 1.1 MB). **Post-deploy
+> verification 10:39Z:** api and celery-worker healthy; celery-worker has 0
+> restarts (the kombu 5.4.2 fix), the soccer canary reports 100/100 distinct
+> home probabilities, `next_draw_date` from 10:23Z returns Powerball
+> 2026-12-07 / Mega Millions 2026-12-08, and the ledger holds 88,022 rows in
+> two days (74,100 pass), which is why the pass retention is 90 days rather
+> than 180; disk 57% used (31G free). CI run 47638270123 green through deploy.
+> **Still open:** `REQUIRE_STRONG_JWT_SECRET` stays false until the deploy .env
+> is confirmed to have a real JWT secret; watch the first scheduled ledger
+> prune and the next Monday 13:00Z lottery generation (Powerball same-day
+> target).
 
 **Day 1 (production correctness + safety):**
 1. §1.1 serve-bridge fix + loud ensemble failures + canary → verify distinct-probs recover on the next precompute tick.
