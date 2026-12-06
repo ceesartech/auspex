@@ -49,6 +49,8 @@ import rec_gating  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s - %(message)s")
 logger = logging.getLogger("generate_recommendations")
 
+SPORT = "soccer"
+
 # Bookmaker market_type -> the predictions.prediction_type that carries the
 # model probabilities for it. The 1x2 headline is special: its prediction
 # lives under 'match_result', but odds + the API filter use '1x2'.
@@ -71,6 +73,11 @@ ODDS_TO_PREDICTION: dict[str, str] = {
 
 # Markets whose selection embeds a betting line (for the displayed selection).
 LINED_MARKETS = {"over_under", "asian_handicap", "team_total", "over_under_ht"}
+
+# Every bet_type this generator can emit. delete_pending is scoped to these so
+# a soccer match's pending recs for another generator's market can never be
+# withdrawn here (mirrors the per-sport generators' bet_type-scoped deletes).
+EMITTED_BET_TYPES = tuple(ODDS_TO_PREDICTION)
 
 
 # ── Odds freshness guard (audit 2026-09) ──────────────────────────────────
@@ -296,9 +303,11 @@ def list_upcoming(cur, days: int, min_team_history: int = 10) -> list[dict]:
         SELECT m.id::text AS match_id,
                (hh.finished >= %(n)s AND ah.finished >= %(n)s) AS eligible
         FROM matches m
+        JOIN leagues l ON l.id = m.league_id
         JOIN team_history hh ON hh.team_id = m.home_team_id
         JOIN team_history ah ON ah.team_id = m.away_team_id
-        WHERE m.status = 'scheduled'
+        WHERE l.sport = 'soccer'
+          AND m.status = 'scheduled'
           AND m.match_date BETWEEN NOW() AND NOW() + (%(days)s || ' days')::interval
         ORDER BY m.match_date ASC
         """,
@@ -381,11 +390,17 @@ def get_bankroll(cur) -> float:
 
 
 def delete_pending(cur, match_id: str) -> None:
-    """Drop still-actionable picks before re-inserting; never touch picks the
-    user has already placed or that have settled."""
+    """Drop still-actionable SOCCER picks before re-inserting; never touch
+    picks the user has already placed or that have settled.
+
+    Scoped to this generator's bet_types (and reached only for soccer matches
+    now that list_upcoming filters by league sport): the unscoped DELETE this
+    replaces would withdraw another generator's pending row on the same match,
+    and on a non-soccer match it withdrew every pending rec while writing none.
+    """
     cur.execute(
-        "DELETE FROM betting_recommendations WHERE match_id = %s AND status = 'pending'",
-        (match_id,),
+        "DELETE FROM betting_recommendations WHERE match_id = %s AND status = 'pending' " "AND bet_type = ANY(%s)",
+        (match_id, list(EMITTED_BET_TYPES)),
     )
 
 
@@ -435,6 +450,10 @@ def recommend_for_match(
     refused under STALE_ODDS_REASON, so run() can log ONE loud summary of
     the volume we chose not to bet."""
     suppressed: dict[str, int] = {}
+    # One odds query per market, reused for every selection/line of it. The
+    # soccer generator prices dozens of selections per match; without this it
+    # ran one consensus query per selection on every 15-minute tick.
+    consensus_cache: dict = {}
     preds = load_market_predictions(cur, match_id)
     if not preds:
         return 0, suppressed
@@ -465,7 +484,7 @@ def recommend_for_match(
             decision_ledger.record_decision(
                 cur,
                 source="batch_generator",
-                sport="soccer",
+                sport=SPORT,
                 bet_type=market_type,
                 selection=row["selection"],
                 decision="pass",
@@ -491,17 +510,19 @@ def recommend_for_match(
         # disabled outright, and on the live ones model-vs-market
         # DISAGREEMENT is anti-predictive, so the gap is capped).
         # bet_type is the market_type the rec would carry below.
-        gate = rec_gating.gate_for("soccer", market_type)
+        gate = rec_gating.gate_for(SPORT, market_type)
         market_prob = None
         if gate.enabled and gate.max_gap is not None:
             # Only pay for the consensus query when a gap cap can use it;
             # passes_gate stays the authority on the decision itself.
-            market_prob = rec_gating.market_consensus_prob(cur, match_id, market_type, row["selection"], line)
+            market_prob = rec_gating.market_consensus_prob(
+                cur, match_id, market_type, row["selection"], line, rows_cache=consensus_cache
+            )
         # model_prob is p_raw — the TRUE win probability — not the
         # push-adjusted p_kelly, so the gap is measured on the same basis
         # as the market's implied (de-vigged) probability.
         allowed, reason = rec_gating.passes_gate(
-            "soccer",
+            SPORT,
             market_type,
             odds=odds_decimal,
             ev=ev,
@@ -516,7 +537,7 @@ def recommend_for_match(
             decision_ledger.record_decision(
                 cur,
                 source="batch_generator",
-                sport="soccer",
+                sport=SPORT,
                 bet_type=market_type,
                 selection=display_selection(market_type, row["selection"], line),
                 decision="pass",
@@ -574,7 +595,7 @@ def recommend_for_match(
         decision_ledger.record_decision(
             cur,
             source="batch_generator",
-            sport="soccer",
+            sport=SPORT,
             bet_type=market_type,
             selection=sel,
             decision="bet",
@@ -608,12 +629,16 @@ def run(
             logger.info("Evaluating %d upcoming match(es) (bankroll=%.2f)", len(match_ids), bankroll)
             total = 0
             matches_with_recs = 0
+            failures = 0
             suppressed: dict[str, int] = {}
             for mid in match_ids:
                 try:
                     n, gated = recommend_for_match(cur, mid, bankroll, ev_threshold, prob_floor)
                 except Exception as e:
-                    logger.warning("Recommendation generation failed for %s: %s", mid, e)
+                    failures += 1
+                    # Loud, with the match id: a warning-only failure repeated
+                    # for every match is a green DAG over a broken generator.
+                    logger.error("Recommendation generation failed for %s: %s", mid, e, exc_info=True)
                     conn.rollback()
                     continue
                 for reason, count in gated.items():
@@ -631,7 +656,13 @@ def run(
             sum(suppressed.values()),
             _format_suppressions(suppressed),
         )
-    return {"recommendations": total, "matches": matches_with_recs, "suppressed": sum(suppressed.values())}
+    return {
+        "recommendations": total,
+        "matches": matches_with_recs,
+        "evaluated": len(match_ids),
+        "suppressed": sum(suppressed.values()),
+        "failures": failures,
+    }
 
 
 def parse_args(argv=None):
@@ -665,7 +696,14 @@ def main(argv=None):
     if not args.database_url:
         logger.error("DATABASE_URL not set")
         return 2
-    run(args.database_url, args.days, args.ev_threshold, args.prob_floor, args.min_team_history)
+    result = run(args.database_url, args.days, args.ev_threshold, args.prob_floor, args.min_team_history)
+    # All matches failing is a systemic fault (schema drift, DB outage), not a
+    # quiet slate. Surface it as a red task. A minority of per-match failures
+    # is logged at ERROR and does not suppress the rest of the slate.
+    evaluated = result["evaluated"]
+    if evaluated and result["failures"] == evaluated:
+        logger.error("All %d evaluated match(es) failed; exiting non-zero", evaluated)
+        return 1
     return 0
 
 

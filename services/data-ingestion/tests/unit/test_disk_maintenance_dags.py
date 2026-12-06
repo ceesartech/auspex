@@ -109,8 +109,8 @@ def test_disk_maintenance_is_daily_live_and_independent(disk):
     assert kw["is_paused_upon_creation"] is False  # a paused guard is a silent failure
     assert kw["default_args"]["on_failure_callback"] is sys.modules["alerting"].notify_failure
     t = tasks(disk)
-    assert set(t) == {"prune_airflow_task_logs", "prune_docker_images"}
-    assert all(task.downstream == [] for task in t.values())  # one failing never skips the other
+    assert set(t) == {"prune_airflow_task_logs", "prune_docker_images", "prune_bet_decisions"}
+    assert all(task.downstream == [] for task in t.values())  # one failing never skips the others
     assert disk.TASK_LOG_RETENTION_DAYS == 14
 
 
@@ -137,6 +137,25 @@ def test_image_task_runs_the_script_with_flags_it_accepts(disk):
         argv = cmd.split("prune_docker_images.py", 1)[1].split()
         assert mod.main(argv, docker=docker) == 1  # parsed fine, then failed closed on the stub
         assert calls and calls[0][0] == "ps"
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+def test_ledger_prune_task_runs_the_script_with_flags_it_accepts(disk):
+    cmd = tasks(disk)["prune_bet_decisions"].bash_command
+    assert "prune_bet_decisions.py --apply" in cmd
+    assert "--pass-retention-days 180" in cmd
+    source = (REPO / "scripts" / "prune_bet_decisions.py").read_text()
+    for flag in {tok for tok in cmd.split() if tok.startswith("--")}:
+        assert f'"{flag}"' in source, flag
+    spec = importlib.util.spec_from_file_location("pbd_for_dag_test", REPO / "scripts" / "prune_bet_decisions.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        args = mod.parse_args(["--apply", "--pass-retention-days", "180"])
+        assert args.apply is True and args.pass_retention_days == 180
+        assert args.bet_retention_days == 0  # accepted-bet audit kept forever
     finally:
         sys.modules.pop(spec.name, None)
 

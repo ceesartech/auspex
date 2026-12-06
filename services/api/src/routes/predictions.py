@@ -28,8 +28,10 @@ async def get_prediction(
 
     cache_service = CacheService()
     model_version = get_model_version()
+    # The response shape depends on these flags, so they are part of the key.
+    variant = f"exp={int(request.include_explanation)};alt={int(request.include_alternate_models)}"
 
-    cached = cache_service.get_prediction(request.match_id, model_version=model_version)
+    cached = cache_service.get_prediction(request.match_id, model_version=model_version, variant=variant)
     if cached:
         logger.info(f"Returning cached prediction for match {request.match_id}")
         return cached
@@ -47,6 +49,7 @@ async def get_prediction(
             request.match_id,
             prediction.model_dump(),
             model_version=model_version,
+            variant=variant,
         )
 
         return prediction
@@ -75,9 +78,10 @@ async def get_bulk_predictions(
     cache_service = CacheService()
     model_version = get_model_version()
 
+    variant = f"exp={int(request.include_explanation)};alt=0"
     predictions = []
     for match_id in request.match_ids:
-        cached = cache_service.get_prediction(match_id, model_version=model_version)
+        cached = cache_service.get_prediction(match_id, model_version=model_version, variant=variant)
         if cached:
             predictions.append(cached)
         else:
@@ -90,6 +94,7 @@ async def get_bulk_predictions(
                     match_id,
                     prediction.model_dump(),
                     model_version=model_version,
+                    variant=variant,
                 )
                 predictions.append(prediction)
             except Exception as e:

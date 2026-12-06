@@ -1,15 +1,47 @@
 """Recommendation service - value bet detection, Kelly criterion, accumulators"""
 
 import logging
+import math
 import uuid
 from datetime import datetime
 from typing import List, Optional
 
 from models.responses import AccumulatorResponse, MatchInfo, RecommendationResponse
+from services.decision_engine import gate_for
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
+
+
+def selection_probability(expected_value, odds_decimal) -> Optional[float]:
+    """The model probability the recommendation was priced on.
+
+    Generators write EV = p * odds - 1, so p = (EV + 1) / odds. The joined
+    predictions.confidence is the HEADLINE market's max-class confidence, not
+    the probability of the recommended selection: for a 1X2 draw pick it
+    reports the favourite's confidence (e.g. 0.72) as the draw probability.
+    Deriving p from the rec's own EV and price is exact for non-push markets;
+    for an Asian handicap with an integer line the stored EV includes the
+    refunded push mass, so this is a slight overstatement of the win
+    probability (the same convention the generator uses for its gap cap).
+
+    Returns None for malformed or non-positive prices so callers can omit the
+    field rather than display a misleading one.
+    """
+    try:
+        odds = float(odds_decimal)
+        ev = float(expected_value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(odds) or not math.isfinite(ev) or odds <= 1.0:
+        return None
+    probability = (ev + 1.0) / odds
+    # An implied p outside (0, 1] means the stored EV/price pair is corrupt;
+    # report "unknown" rather than display 100% (or a negative probability).
+    if not 0.0 < probability <= 1.0 + 1e-9:
+        return None
+    return min(1.0, probability)
 
 
 class RecommendationService:
@@ -27,20 +59,36 @@ class RecommendationService:
         limit: int = 20,
         user_id: Optional[str] = None,
     ) -> List[RecommendationResponse]:
-        """Get active betting recommendations from the vw_active_recommendations view"""
+        """Get active betting recommendations (pending/placed, pre-kickoff)."""
 
+        # Query the base tables rather than vw_active_recommendations: the
+        # view does not expose br.match_id or l.sport, and the service was
+        # filling MatchInfo.match_id with the RECOMMENDATION id (a different
+        # UUID), so every consumer that links or joins on the match id landed
+        # on a non-existent match. The view's ORDER BY is also not guaranteed
+        # through an outer WHERE/LIMIT; order explicitly here.
         query = text(
             """
-            SELECT recommendation_id, match_date, league_name,
-                   home_team, away_team, bet_type, selection,
-                   odds_at_recommendation, bookmaker, confidence_rating,
-                   expected_value, recommended_stake, reasoning,
-                   status, model_name, model_confidence
-            FROM vw_active_recommendations
-            WHERE (:confidence_level IS NULL OR UPPER(confidence_rating) = :confidence_level)
-            AND (:market_type IS NULL OR bet_type = :market_type)
-            AND (:min_odds IS NULL OR odds_at_recommendation >= :min_odds)
-            AND (:max_odds IS NULL OR odds_at_recommendation <= :max_odds)
+            SELECT br.id AS recommendation_id, m.id AS match_id, l.sport AS sport,
+                   m.match_date, l.name AS league_name,
+                   ht.name AS home_team, at.name AS away_team,
+                   br.bet_type, br.selection,
+                   br.odds_at_recommendation, br.bookmaker, br.confidence_rating,
+                   br.expected_value, br.recommended_stake, br.reasoning,
+                   br.status
+            FROM betting_recommendations br
+            JOIN predictions p ON br.prediction_id = p.id
+            JOIN matches m ON br.match_id = m.id
+            JOIN leagues l ON m.league_id = l.id
+            JOIN teams ht ON m.home_team_id = ht.id
+            JOIN teams at ON m.away_team_id = at.id
+            WHERE br.status IN ('pending', 'placed')
+            AND m.match_date > NOW()
+            AND (:confidence_level IS NULL OR UPPER(br.confidence_rating) = :confidence_level)
+            AND (:market_type IS NULL OR br.bet_type = :market_type)
+            AND (:min_odds IS NULL OR br.odds_at_recommendation >= :min_odds)
+            AND (:max_odds IS NULL OR br.odds_at_recommendation <= :max_odds)
+            ORDER BY br.expected_value DESC NULLS LAST, br.created_at DESC
             LIMIT :limit
         """
         )
@@ -64,7 +112,7 @@ class RecommendationService:
                 RecommendationResponse(
                     recommendation_id=str(row.recommendation_id),
                     match_info=MatchInfo(
-                        match_id=str(row.recommendation_id),
+                        match_id=str(row.match_id),
                         league_name=row.league_name,
                         home_team=row.home_team,
                         away_team=row.away_team,
@@ -79,8 +127,8 @@ class RecommendationService:
                     confidence_level=row.confidence_rating or "medium",
                     reasoning=row.reasoning or "",
                     expires_at=row.match_date,
-                    sport=None,
-                    model_probability=(float(row.model_confidence) if row.model_confidence is not None else None),
+                    sport=row.sport,
+                    model_probability=selection_probability(row.expected_value, row.odds_at_recommendation),
                 )
             )
 
@@ -125,6 +173,7 @@ class RecommendationService:
         query = text(
             """
             SELECT rec.id            AS recommendation_id,
+                   r.id              AS race_id,
                    r.race_date,
                    r.track_name,
                    r.race_number,
@@ -169,7 +218,7 @@ class RecommendationService:
                 RecommendationResponse(
                     recommendation_id=str(row.recommendation_id),
                     match_info=MatchInfo(
-                        match_id=str(row.recommendation_id),
+                        match_id=str(row.race_id),
                         league_name=league,
                         home_team=row.horse_name,
                         away_team="Field",
@@ -200,13 +249,13 @@ class RecommendationService:
 
         query = text(
             """
-            SELECT br.id as recommendation_id, m.match_date,
+            SELECT br.id as recommendation_id, m.id as match_id,
+                   l.sport as sport, m.match_date,
                    l.name as league_name, ht.name as home_team,
                    at.name as away_team, br.bet_type, br.selection,
                    br.odds_at_recommendation, br.bookmaker,
                    br.confidence_rating, br.expected_value,
-                   br.recommended_stake, br.reasoning,
-                   p.confidence as model_confidence
+                   br.recommended_stake, br.reasoning
             FROM betting_recommendations br
             JOIN predictions p ON br.prediction_id = p.id
             JOIN matches m ON br.match_id = m.id
@@ -229,7 +278,7 @@ class RecommendationService:
                 RecommendationResponse(
                     recommendation_id=str(row.recommendation_id),
                     match_info=MatchInfo(
-                        match_id=str(row.recommendation_id),
+                        match_id=str(row.match_id),
                         league_name=row.league_name,
                         home_team=row.home_team,
                         away_team=row.away_team,
@@ -244,8 +293,8 @@ class RecommendationService:
                     confidence_level=row.confidence_rating or "medium",
                     reasoning=row.reasoning or "",
                     expires_at=row.match_date,
-                    sport=None,
-                    model_probability=(float(row.model_confidence) if row.model_confidence is not None else None),
+                    sport=row.sport,
+                    model_probability=selection_probability(row.expected_value, row.odds_at_recommendation),
                 )
             )
 
@@ -266,16 +315,19 @@ class RecommendationService:
     ) -> AccumulatorResponse:
         """Build optimized accumulator bet using available recommendations"""
 
-        # Fetch high-confidence recommendations for accumulator legs
+        # Fetch a value-ordered candidate pool. The SQL confidence filter is a
+        # coarse superset of the per-selection filter below (a headline
+        # max-class confidence is always >= the recommended selection's own
+        # probability), so it cheaply bounds the scan without excluding a
+        # valid leg.
         query = text(
             """
             SELECT br.id as recommendation_id, m.id as match_id,
-                   m.match_date, l.name as league_name,
+                   l.sport as sport, m.match_date, l.name as league_name,
                    ht.name as home_team, at.name as away_team,
                    br.bet_type, br.selection, br.odds_at_recommendation,
                    br.bookmaker, br.confidence_rating,
-                   br.expected_value, br.recommended_stake, br.reasoning,
-                   p.confidence as model_confidence
+                   br.expected_value, br.recommended_stake, br.reasoning
             FROM betting_recommendations br
             JOIN predictions p ON br.prediction_id = p.id
             JOIN matches m ON br.match_id = m.id
@@ -285,21 +337,23 @@ class RecommendationService:
             WHERE br.status = 'pending'
             AND m.match_date > NOW()
             AND p.confidence >= :confidence_threshold
-            ORDER BY p.confidence DESC, br.expected_value DESC
+            ORDER BY br.expected_value DESC NULLS LAST, p.confidence DESC
             LIMIT :max_candidates
         """
         )
 
+        max_candidates = max(50, max_legs * 10)
         results = self.db.execute(
             query,
-            {"confidence_threshold": confidence_threshold, "max_candidates": max_legs * 3},
+            {"confidence_threshold": confidence_threshold, "max_candidates": max_candidates},
         ).fetchall()
 
         if len(results) < min_legs:
             raise ValueError(f"Not enough qualifying recommendations. Found {len(results)}, need {min_legs}.")
 
-        # Select legs optimizing for total odds within range while enforcing
-        # one leg per match_id (correlated same-match legs invalidate independence).
+        # Select legs optimizing for expected value while enforcing one leg per
+        # match_id (correlated same-match legs invalidate the independence
+        # assumption), the stream gates, and the caller's odds bounds.
         selected_legs: List = []
         seen_match_ids: set = set()
         total_odds = 1.0
@@ -310,23 +364,45 @@ class RecommendationService:
             if match_key is not None and match_key in seen_match_ids:
                 continue
 
-            leg_odds = float(row.odds_at_recommendation)
-            new_total = total_odds * leg_odds
+            sport = (getattr(row, "sport", None) or "").strip().lower()
+            bet_type = (row.bet_type or "").strip().lower()
+            gate = gate_for(sport, bet_type)
+            if not gate.enabled:
+                continue
 
-            if new_total > max_total_odds and len(selected_legs) >= min_legs:
-                break
+            leg_odds = float(row.odds_at_recommendation)
+            leg_ev = float(row.expected_value or 0.0)
+            leg_prob = selection_probability(leg_ev, leg_odds)
+            if leg_prob is None or leg_prob < confidence_threshold:
+                continue
+            if gate.max_odds is not None and leg_odds >= gate.max_odds:
+                continue
+            if gate.max_ev is not None and leg_ev > gate.max_ev:
+                continue
+
+            new_total = total_odds * leg_odds
+            if new_total > max_total_odds:
+                continue
 
             selected_legs.append(row)
             if match_key is not None:
                 seen_match_ids.add(match_key)
             total_odds = new_total
-            combined_prob *= float(row.model_confidence)
+            combined_prob *= leg_prob
 
             if len(selected_legs) >= max_legs:
                 break
 
         if len(selected_legs) < min_legs:
-            raise ValueError(f"Could not build accumulator within odds range. " f"Best total odds: {total_odds:.2f}")
+            raise ValueError(
+                f"Could not build an accumulator with {min_legs}-{max_legs} legs under "
+                f"total odds {min_total_odds:.2f}-{max_total_odds:.2f}. Best total odds: {total_odds:.2f}"
+            )
+        if total_odds < min_total_odds:
+            raise ValueError(
+                f"Could not reach the requested minimum total odds {min_total_odds:.2f} "
+                f"within {max_legs} legs. Best total odds: {total_odds:.2f}"
+            )
 
         # Calculate Kelly criterion for accumulator, bounded by the global
         # 2.5% MAX_STAKE_FRACTION cap shared with scripts/rec_gating.py.
@@ -363,6 +439,8 @@ class RecommendationService:
                     confidence_level=row.confidence_rating or "medium",
                     reasoning=row.reasoning or "",
                     expires_at=row.match_date,
+                    sport=getattr(row, "sport", None),
+                    model_probability=selection_probability(row.expected_value, row.odds_at_recommendation),
                 )
             )
 

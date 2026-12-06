@@ -93,7 +93,7 @@ class TestRateLimiter:
             rl_module.settings.RATE_LIMIT_WINDOW = original_window
 
     @pytest.mark.asyncio
-    async def test_rate_limiter_uses_auth_header_as_id(self, mock_settings):
+    async def test_rate_limiter_does_not_key_on_an_unverified_token(self, mock_settings):
         from middleware.rate_limiter import RateLimitMiddleware
 
         app = MagicMock()
@@ -101,6 +101,9 @@ class TestRateLimiter:
 
         request = MagicMock()
         request.client.host = "127.0.0.1"
+        # An unverified token must fall back to the IP. Keying on the raw
+        # header let a caller rotate a bogus token per request to get a
+        # fresh bucket every time (and retained every header forever).
         request.headers.get.return_value = "Bearer some-token-here"
 
         response = MagicMock()
@@ -109,8 +112,27 @@ class TestRateLimiter:
 
         await limiter.dispatch(request, call_next)
 
-        # Token should be the client identifier
-        assert "Bearer some-token-here" in limiter.requests
+        assert "ip:127.0.0.1" in limiter.requests
+        assert not any("Bearer" in key for key in limiter.requests)
+
+    @pytest.mark.asyncio
+    async def test_rate_limiter_keys_a_verified_user_by_subject(self, mock_settings):
+        from middleware import rate_limiter
+
+        app = MagicMock()
+        limiter = rate_limiter.RateLimitMiddleware(app)
+
+        request = MagicMock()
+        request.client.host = "127.0.0.1"
+        request.headers.get.return_value = "Bearer token"
+        response = MagicMock()
+        response.headers = {}
+        call_next = AsyncMock(return_value=response)
+
+        with patch.object(rate_limiter, "_verified_user_id", return_value="user-1"):
+            await limiter.dispatch(request, call_next)
+
+        assert "user:user-1" in limiter.requests
 
     @pytest.mark.asyncio
     async def test_rate_limiter_cleans_old_requests(self, mock_settings):
@@ -119,12 +141,12 @@ class TestRateLimiter:
         app = MagicMock()
         limiter = RateLimitMiddleware(app)
 
-        client_id = "127.0.0.1"
+        client_id = "ip:127.0.0.1"
         # Add old request (beyond window)
         limiter.requests[client_id] = [time.time() - 120]
 
         request = MagicMock()
-        request.client.host = client_id
+        request.client.host = "127.0.0.1"
         request.headers.get.return_value = None
 
         response = MagicMock()
@@ -135,6 +157,24 @@ class TestRateLimiter:
 
         # Old request should be cleaned, only new one remains
         assert len(limiter.requests[client_id]) == 1
+
+    @pytest.mark.asyncio
+    async def test_rate_limiter_prunes_buckets_for_clients_that_never_return(self, mock_settings):
+        from middleware.rate_limiter import RateLimitMiddleware
+
+        app = MagicMock()
+        limiter = RateLimitMiddleware(app)
+        limiter.requests["ip:old"] = [time.time() - 120]
+
+        request = MagicMock()
+        request.client.host = "127.0.0.1"
+        request.headers.get.return_value = None
+        response = MagicMock()
+        response.headers = {}
+
+        await limiter.dispatch(request, AsyncMock(return_value=response))
+
+        assert "ip:old" not in limiter.requests
 
 
 class TestErrorHandler:

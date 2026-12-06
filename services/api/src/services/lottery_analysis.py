@@ -45,7 +45,7 @@ class GameConfig:
 # unit tests / scripts load it directly by file path (to dodge the repo-root
 # `services/` package-name clash) — fall back to loading the sibling file.
 try:
-    from services.lottery_rules import current_rules
+    from services.lottery_rules import analysis_window_starts, any_prize_odds, current_rules, next_draw_date
 except ImportError:  # pragma: no cover — file-path loaders
     import importlib.util as _ilu
     import sys as _sys
@@ -59,6 +59,9 @@ except ImportError:  # pragma: no cover — file-path loaders
         _sys.modules["lottery_rules"] = _rules
         _spec.loader.exec_module(_rules)
     current_rules = _rules.current_rules  # type: ignore[assignment, no-redef]
+    analysis_window_starts = _rules.analysis_window_starts  # type: ignore[assignment, no-redef]
+    any_prize_odds = _rules.any_prize_odds  # type: ignore[assignment, no-redef]
+    next_draw_date = _rules.next_draw_date  # type: ignore[assignment, no-redef]
 
 _BONUS_NAMES = {"powerball": "powerball", "mega_millions": "megaball"}
 

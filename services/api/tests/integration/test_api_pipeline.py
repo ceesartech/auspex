@@ -77,6 +77,8 @@ class TestPredictionToRecommendationFlow:
         recs = [
             mock_row(
                 recommendation_id=uuid.uuid4(),
+                match_id=uuid.uuid4(),
+                sport="soccer",
                 match_date=datetime(2025, 3, 15, 15, 0),
                 league_name="Premier League",
                 home_team="Arsenal",

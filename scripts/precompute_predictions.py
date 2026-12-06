@@ -412,12 +412,24 @@ def run(database_url: str, days: int, notify_threshold: float, notify: bool) -> 
     upcoming = list_upcoming(database_url, days)
     if not upcoming:
         logger.info("No upcoming matches with features in the next %d days", days)
-        return {"predicted": 0, "market_rows": 0, "alerts_queued": 0, "queue_depth": 0}
+        return {
+            "predicted": 0,
+            "attempted": 0,
+            "failed": 0,
+            "market_rows": 0,
+            "alerts_queued": 0,
+            "queue_depth": 0,
+        }
 
     predicted = 0
     market_rows = 0
     ou_anchored = 0
     ou_unanchored = 0
+    # Every match that got as far as a features row. `failed == attempted` is
+    # a systemic serve-path failure (schema drift, model reload, feature
+    # contract), not a quiet slate: it must fail the DAG, because the July
+    # constant-prior incident was a green pipeline serving nothing useful.
+    attempted = failed = 0
     # Per-match HT and HT/FT derivation failures are logged one by one as
     # warnings; these counters turn them into ONE end-of-run error so a
     # systematic failure (every match, every tick) cannot hide in the noise.
@@ -433,9 +445,13 @@ def run(database_url: str, days: int, notify_threshold: float, notify: bool) -> 
                 # PredictionService needs a SQLAlchemy session for DB ops;
                 # we sidestep that by calling lower-level helpers directly.
                 # For simplicity, hit features_cache + run the model ourselves:
+                # Pin feature_set='baseline' like the training query does.
+                # Without the pin the newest row of ANY set wins, so a future
+                # second feature set for soccer could silently feed the 1x2
+                # ensemble another sport's / another contract's columns.
                 cur.execute(
                     "SELECT features FROM features_cache "
-                    "WHERE match_id = %s AND expires_at > NOW() "
+                    "WHERE match_id = %s AND feature_set = 'baseline' AND expires_at > NOW() "
                     "ORDER BY computed_at DESC LIMIT 1",
                     (m["match_id"],),
                 )
@@ -447,14 +463,13 @@ def run(database_url: str, days: int, notify_threshold: float, notify: bool) -> 
                 models = svc.models
                 ensemble = models.get("soccer:match_result")
                 if not ensemble:
+                    # A missing ensemble means every match would be skipped.
+                    # Raise (red DAG) instead of returning a partial summary
+                    # that Airflow reports as success.
                     logger.error("No soccer:match_result ensemble loaded; aborting")
-                    return {
-                        "predicted": predicted,
-                        "market_rows": market_rows,
-                        "alerts_queued": len(alerts),
-                        "queue_depth": 0,
-                    }
+                    raise RuntimeError("soccer:match_result ensemble not loaded; serve path cannot run")
 
+                attempted += 1
                 try:
                     import numpy as np
                     import pandas as pd
@@ -503,8 +518,9 @@ def run(database_url: str, days: int, notify_threshold: float, notify: bool) -> 
 
                     proba = ensemble.predict_proba(pd.DataFrame([filled]))[0]
                     if not np.all(np.isfinite(proba)):
-                        logger.info(
-                            "Skipping %s: features insufficient even after median fill",
+                        failed += 1
+                        logger.error(
+                            "Skipping %s: features insufficient even after median fill (non-finite proba)",
                             m["match_id"],
                         )
                         continue
@@ -516,7 +532,8 @@ def run(database_url: str, days: int, notify_threshold: float, notify: bool) -> 
                         "probabilities": {labels[i]: float(proba[i]) for i in range(3)},
                     }
                 except Exception as e:
-                    logger.warning("Predict failed for %s: %s", m["match_id"], e)
+                    failed += 1
+                    logger.error("Predict failed for %s: %s", m["match_id"], e, exc_info=True)
                     continue
 
                 store_prediction(cur, m["match_id"], pred, model_version)
@@ -657,6 +674,10 @@ def run(database_url: str, days: int, notify_threshold: float, notify: bool) -> 
         len(alerts),
         queue_depth,
     )
+    if attempted and failed == attempted:
+        raise RuntimeError(
+            f"all {attempted} attempted soccer match(es) failed to predict; " "see the per-match ERROR lines above"
+        )
     if ht_failed or htft_failed:
         logger.error(
             "Half-time derivation failures this run: HT markets failed on %d of %d matches, HT/FT on %d of %d (%s)",
@@ -672,6 +693,8 @@ def run(database_url: str, days: int, notify_threshold: float, notify: bool) -> 
         )
     return {
         "predicted": predicted,
+        "attempted": attempted,
+        "failed": failed,
         "market_rows": market_rows,
         "ou_anchored": ou_anchored,
         "ou_unanchored": ou_unanchored,

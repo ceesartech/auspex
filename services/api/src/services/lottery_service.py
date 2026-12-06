@@ -11,7 +11,7 @@ not by any (impossible) win probability.
 import json
 import logging
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import httpx
@@ -26,7 +26,7 @@ from services.lottery_live import (
     parse_powerball_api,
     parse_powerball_homepage,
 )
-from services.lottery_rules import DRAW_WEEKDAYS, analysis_window_starts
+from services.lottery_rules import analysis_window_starts, next_draw_date
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -130,16 +130,14 @@ class LotteryService:
         return result
 
     def next_draw_date(self, game: str, today: Optional[date] = None) -> Optional[date]:
-        """Next scheduled draw date after `today`, for tagging persisted lines."""
-        today = today or date.today()
-        days = DRAW_WEEKDAYS.get(game, set())
-        if not days:
-            return None
-        for i in range(1, 8):
-            d = today + timedelta(days=i)
-            if d.weekday() in days:
-                return d
-        return None
+        """Next scheduled draw date for tagging persisted lines.
+
+        Delegates to lottery_rules.next_draw_date so the API and the batch
+        ledger cannot disagree about whether today's still-upcoming draw is a
+        valid target (the old tomorrow-only scan skipped every same-weekday
+        draw).
+        """
+        return next_draw_date(game, today)
 
     def recommend(
         self,

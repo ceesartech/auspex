@@ -46,25 +46,33 @@ class CacheService:
         match_id: str,
         model_version: Optional[str] = None,
         features: Optional[Any] = None,
+        variant: str = "",
     ) -> str:
         """Build a cache key. Keys are scoped by model_version + feature_hash
         so that a model retrain or a feature recompute invalidates the cache
         automatically without an explicit purge step.
+
+        `variant` distinguishes response shapes for the same match (e.g.
+        include_explanation on/off). Without it the first caller's shape was
+        served to every later caller for the TTL; a request asking for an
+        explanation could receive a cached response built without one.
         """
         version = model_version or "v0"
-        return f"prediction:{match_id}:{version}:{_feature_hash(features)}"
+        suffix = f":{variant}" if variant else ""
+        return f"prediction:{match_id}:{version}:{_feature_hash(features)}{suffix}"
 
     def get_prediction(
         self,
         match_id: str,
         model_version: Optional[str] = None,
         features: Optional[Any] = None,
+        variant: str = "",
     ) -> Optional[dict]:
         """Get cached prediction"""
         if not self.redis:
             return None
 
-        key = self._prediction_key(match_id, model_version, features)
+        key = self._prediction_key(match_id, model_version, features, variant)
 
         try:
             cached = self.redis.get(key)
@@ -82,12 +90,13 @@ class CacheService:
         ttl: Optional[int] = None,
         model_version: Optional[str] = None,
         features: Optional[Any] = None,
+        variant: str = "",
     ):
         """Cache prediction"""
         if not self.redis:
             return
 
-        key = self._prediction_key(match_id, model_version, features)
+        key = self._prediction_key(match_id, model_version, features, variant)
         ttl = ttl or self.ttl
 
         try:

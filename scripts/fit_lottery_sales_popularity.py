@@ -164,18 +164,46 @@ def build_dataset(rows: list[dict]) -> list[dict]:
 
 
 def ols(y: np.ndarray, X: np.ndarray) -> dict:
-    """Plain OLS with intercept; classical SEs."""
+    """OLS with intercept and classical SEs, tolerating a rank-deficient design.
+
+    The feature set is collinear by construction on some draws (consecutive
+    pairs and <=2-decade clustering are often all-zero; <=12 is a subset of
+    <=31). `np.linalg.inv(X'X)` then raises LinAlgError or, worse, returns
+    inf/NaN and poisons every SE with a warning storm. The pseudo-inverse is
+    the minimum-norm solution in that case, and `rank`/`condition` let the
+    report say the fit is degenerate instead of presenting infinite
+    significance as a result.
+    """
     n, k = X.shape
     Xi = np.column_stack([np.ones(n), X])
     beta, *_ = np.linalg.lstsq(Xi, y, rcond=None)
-    resid = y - Xi @ beta
+    # NumPy's accelerated matmul can emit a spurious divide-by-zero/overflow
+    # warning on a benign design (observed with macOS Accelerate). Suppress the
+    # FP flags around this one product, then fail loudly if the residual really
+    # is non-finite rather than reporting a poisoned fit.
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        resid = y - Xi @ beta
+    if not np.isfinite(beta).all() or not np.isfinite(resid).all():
+        raise ValueError("OLS produced a non-finite solution; check the design matrix for NaN/inf")
     dof = n - (k + 1)
-    sigma2 = float(resid @ resid) / max(1, dof)
-    cov = sigma2 * np.linalg.inv(Xi.T @ Xi)
-    se = np.sqrt(np.diag(cov))
+    rank = int(np.linalg.matrix_rank(Xi))
+    if dof <= 0:
+        return {
+            "beta": beta,
+            "se": np.full(k + 1, np.nan),
+            "r2": float("nan"),
+            "n": n,
+            "rank": rank,
+            "dof": dof,
+        }
+    sigma2 = float(resid @ resid) / dof
+    # pinv, not inv: a rank-deficient X'X has no inverse, and the achievable
+    # minimum-norm variance is what we can honestly report.
+    cov = sigma2 * np.linalg.pinv(Xi.T @ Xi, hermitian=True)
+    se = np.sqrt(np.clip(np.diag(cov), 0.0, None))
     ss_tot = float(((y - y.mean()) ** 2).sum())
     r2 = 1.0 - float(resid @ resid) / ss_tot if ss_tot > 0 else float("nan")
-    return {"beta": beta, "se": se, "r2": r2, "n": n}
+    return {"beta": beta, "se": se, "r2": r2, "n": n, "rank": rank, "dof": dof}
 
 
 def report_sales_curve(data: list[dict]) -> None:
@@ -207,6 +235,12 @@ def report_popularity_fit(data: list[dict]) -> None:
     X = np.array([d["features"] for d in data])
     fit = ols(y, X)
     print(f"\n== POPULARITY REGRESSION (n={fit['n']}, R^2={fit['r2']:.3f}) ==")
+    if fit.get("rank", len(FEATURE_NAMES) + 1) < len(FEATURE_NAMES) + 1:
+        print(
+            f"!! RANK-DEFICIENT DESIGN: rank {fit['rank']} of {len(FEATURE_NAMES) + 1} "
+            "(a feature is constant or collinear on this sample); coefficients are "
+            "minimum-norm and SEs for unidentifiable terms are not meaningful."
+        )
     print("y = log(observed / expected winners) at mains-dependent tiers")
     print(f"{'term':>14} | {'coef':>8} | {'se':>7} | {'t':>6}")
     names = ("intercept",) + FEATURE_NAMES

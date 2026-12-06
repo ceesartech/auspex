@@ -376,6 +376,22 @@ _CONSENSUS_SQL = f"""
     ORDER BY bookmaker, lower(selection), line, timestamp DESC NULLS LAST
 """
 
+# Batched form: every line of one market in ONE query. The generators walk
+# many selections of the same market per match (soccer offers over/under and
+# Asian handicap at many lines); one query per selection was thousands of
+# round-trips per tick. The Python grouping below filters down to the wanted
+# line, so this returns a strict superset of the per-line query's rows.
+_CONSENSUS_SQL_ALL = f"""
+    SELECT DISTINCT ON (bookmaker, lower(selection), line)
+           bookmaker, selection, line, odds_decimal
+    FROM odds
+    WHERE match_id = %(match_id)s
+      AND market_type = %(market_type)s
+      AND is_live = false
+      AND {ODDS_AGE_HOURS_SQL} <= %(max_age_hours)s
+    ORDER BY bookmaker, lower(selection), line, timestamp DESC NULLS LAST
+"""
+
 
 def _same_line(a, b) -> bool:
     """Line equality that treats NULL as its own value (SQL IS NOT DISTINCT
@@ -456,6 +472,7 @@ def market_consensus_prob(
     selection: str,
     line: float | None = None,
     max_age_hours: float = MAX_ODDS_AGE_HOURS,
+    rows_cache: dict | None = None,
 ) -> float | None:
     """De-vigged multi-book consensus probability for one selection.
 
@@ -486,33 +503,57 @@ def market_consensus_prob(
     quote the whole selection set.
 
     `cur` is a psycopg2 RealDictCursor-style cursor; exactly one query is run.
+    Pass the SAME `rows_cache` dict for every selection of a match/market to
+    run one query per market instead of one per selection (the generators do
+    this). The cache key includes the freshness bound, so a cached row set can
+    never be reused under a different age policy.
     """
     sel, resolved_line = split_selection_line(selection, line)
     market = _norm(market_type)
     sign_flipped = market in SIGN_FLIPPED_LINE_MARKETS and resolved_line is not None
     opposite_line = -resolved_line if sign_flipped else resolved_line
     required, group_total = OVERLAPPING_MARKETS.get(market, (None, 1.0))
-    cur.execute(
-        _CONSENSUS_SQL,
-        {
-            "match_id": match_id,
-            "market_type": market,
-            "line": resolved_line,
-            "opposite_line": opposite_line,
-            "max_age_hours": max_age_hours,
-        },
-    )
-    rows = cur.fetchall() or []
+    if rows_cache is not None:
+        cache_key = (match_id, market, float(max_age_hours))
+        rows = rows_cache.get(cache_key)
+        if rows is None:
+            cur.execute(
+                _CONSENSUS_SQL_ALL,
+                {
+                    "match_id": match_id,
+                    "market_type": market,
+                    "max_age_hours": max_age_hours,
+                },
+            )
+            rows = cur.fetchall() or []
+            rows_cache[cache_key] = rows
+    else:
+        cur.execute(
+            _CONSENSUS_SQL,
+            {
+                "match_id": match_id,
+                "market_type": market,
+                "line": resolved_line,
+                "opposite_line": opposite_line,
+                "max_age_hours": max_age_hours,
+            },
+        )
+        rows = cur.fetchall() or []
 
     by_book: dict[str, dict[str, float]] = {}
     for row in rows:
         row_sel = _norm(row["selection"])
+        # Target line for every market, not just the sign-flipped ones: the
+        # batched query returns every line, and over/under rows at 3.5 must
+        # never be de-vigged into the 2.5 group. For a sign-flipped handicap
+        # the target side keeps its point and the other side belongs at the
+        # negated point.
         if sign_flipped:
-            # The target side keeps its own point; every other side belongs to
-            # the group only at the negated point.
             wanted_line = resolved_line if row_sel == sel else opposite_line
-            if not _same_line(row.get("line"), wanted_line):
-                continue
+        else:
+            wanted_line = resolved_line
+        if not _same_line(row.get("line"), wanted_line):
+            continue
         book = _norm(row["bookmaker"])
         price = row["odds_decimal"]
         by_book.setdefault(book, {})[row_sel] = float(price) if price is not None else 0.0

@@ -600,15 +600,24 @@ class TestPredictionService:
             calls = []
 
             def side_effect(query, params=None):
-                calls.append((str(query), params))
+                sql = str(query)
+                calls.append((sql, params))
                 result = MagicMock()
-                result.fetchone.return_value = {1: match, 2: mock_row(features={})}.get(len(calls), stored)
+                if "features_cache" in sql:
+                    result.fetchone.return_value = mock_row(features={})
+                elif "FROM predictions" in sql:
+                    result.fetchone.return_value = stored
+                else:
+                    result.fetchone.return_value = match
                 return result
 
             mock_db.execute.side_effect = side_effect
             # No model loaded: every task is skipped and the fallback answers.
             response = PredictionService(mock_db, models={}).predict_match(match_id=str(match.id), **kwargs)
-            assert response.predicted_outcome == "home" and len(calls) == 3
+            # A sport with no TaskSpec needs no feature lookup (match + stored
+            # prediction); a known sport also fetches its pinned feature set.
+            expected_calls = 3 if sport in ("nhl", "soccer") else 2
+            assert response.predicted_outcome == "home" and len(calls) == expected_calls
             return calls[-1]
 
         for sport, kwargs, prediction_type in (
@@ -792,6 +801,27 @@ class TestCacheService:
             service.invalidate_prediction("match123")
             mock_redis.scan_iter.assert_called_once()
             assert mock_redis.delete.call_count == 2
+
+    def test_cache_key_separates_response_variants(self, mock_settings):
+        """A request asking for an explanation must not receive a cached
+        response that was built without one (and vice versa)."""
+        with patch("services.cache_service.Redis") as mock_redis_cls:
+            mock_redis = MagicMock()
+            mock_redis_cls.from_url.return_value = mock_redis
+
+            from services.cache_service import CacheService
+
+            service = CacheService()
+            service.redis = mock_redis
+            service.set_prediction("match123", {"outcome": "home"}, model_version="v1", variant="exp=1;alt=0")
+            key_with = mock_redis.setex.call_args[0][0]
+
+            service.set_prediction("match123", {"outcome": "home"}, model_version="v1", variant="exp=0;alt=0")
+            key_without = mock_redis.setex.call_args[0][0]
+
+            assert key_with != key_without
+            assert key_with.endswith(":exp=1;alt=0")
+            assert key_without.endswith(":exp=0;alt=0")
 
     def test_cache_graceful_redis_failure(self, mock_settings):
         with patch("services.cache_service.Redis") as mock_redis_cls:

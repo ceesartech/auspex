@@ -334,6 +334,7 @@ def recommend_for_match(
     log the summary; silence is the failure mode we are guarding against."""
     if suppressed is None:
         suppressed = {}
+    consensus_cache: dict = {}
     preds = load_nba_predictions(cur, match_id)
     if not preds:
         return 0
@@ -411,7 +412,9 @@ def recommend_for_match(
             # model-vs-market disagreement the gap cap exists to bound.
             market_prob = None
             if gate.max_gap is not None:
-                market_prob = rec_gating.market_consensus_prob(cur, match_id, market, selection, offer.get("line"))
+                market_prob = rec_gating.market_consensus_prob(
+                    cur, match_id, market, selection, offer.get("line"), rows_cache=consensus_cache
+                )
             ok, reason = rec_gating.passes_gate(
                 SPORT, market, odds=odds_decimal, ev=ev, model_prob=raw_prob, market_prob=market_prob
             )

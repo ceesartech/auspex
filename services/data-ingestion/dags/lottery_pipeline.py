@@ -46,6 +46,10 @@ with DAG(
     schedule="0 13 * * *",  # daily, after the NY feed's morning update
     catchup=False,
     max_active_runs=1,
+    # This deployment starts new DAGs paused (core.dags_are_paused_at_creation
+    # = true). The lottery feature was intentionally made live at rollout and
+    # a fresh Airflow metadata DB must not silently put it back to sleep.
+    is_paused_upon_creation=False,
     tags=["auspex", "lottery"],
 ) as dag:
 

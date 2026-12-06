@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from auth.dependencies import require_auth
 from database import get_db
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from services.decision_engine import (
     DEFAULT_DAILY_EXPOSURE_FRACTION,
@@ -146,8 +146,21 @@ def _resolve_bankroll(db: Session, requested: Optional[float]) -> float:
     return 1000.0
 
 
-def _persist_decision(db: Session, result: BetDecisionResult, source: str, user_id: str) -> Optional[str]:
-    """Append one immutable row to bet_decisions; returns inserted UUID string or None if skipped."""
+def _persist_decision(
+    db: Session,
+    result: BetDecisionResult,
+    source: str,
+    user_id: str,
+    *,
+    strict: bool = False,
+) -> Optional[str]:
+    """Append one immutable row to bet_decisions.
+
+    Returns the inserted UUID, or None when the insert is skipped. `strict`
+    re-raises instead: an endpoint that was asked to record the decision must
+    not answer 200 with a null id when nothing was recorded (the audit row is
+    the whole point of record=true).
+    """
     try:
         row = db.execute(
             text(
@@ -200,6 +213,8 @@ def _persist_decision(db: Session, result: BetDecisionResult, source: str, user_
             db.rollback()
         except Exception:
             pass
+        if strict:
+            raise
         return None
 
 
@@ -254,7 +269,15 @@ async def evaluate_single_bet(
     )
     decision_id = None
     if request.record:
-        decision_id = _persist_decision(db, result, "api_evaluate", str(user.get("user_id", "unknown")))
+        try:
+            decision_id = _persist_decision(
+                db, result, "api_evaluate", str(user.get("user_id", "unknown")), strict=True
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to persist the decision audit row; nothing was recorded",
+            ) from exc
     response = asdict(result)
     response["decision_id"] = decision_id
     return response
@@ -284,14 +307,22 @@ async def evaluate_bet_portfolio(
     recorded_ids: List[str] = []
     if request.record:
         uid = str(user.get("user_id", "unknown"))
-        for alloc in result.accepted:
-            did = _persist_decision(db, alloc.decision, "api_portfolio", uid)
+        failed = 0
+        for decision in [a.decision for a in result.accepted] + result.rejected:
+            try:
+                did = _persist_decision(db, decision, "api_portfolio", uid, strict=True)
+            except Exception:
+                failed += 1
+                continue
             if did:
                 recorded_ids.append(did)
-        for rej in result.rejected:
-            did = _persist_decision(db, rej, "api_portfolio", uid)
-            if did:
-                recorded_ids.append(did)
+        if failed:
+            # Report the partial write instead of returning 200 as if the
+            # whole slate were durably audited.
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(f"Failed to persist {failed} decision audit row(s); " f"{len(recorded_ids)} were recorded"),
+            )
     response = asdict(result)
     response["recorded_decision_ids"] = recorded_ids
     return response

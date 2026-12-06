@@ -832,7 +832,6 @@ class PredictionService:
             raise ValueError(f"Match {match_id} not found")
 
         sport = match_data.get("sport") or "soccer"
-        features = self._get_match_features(match_id, feature_set=None)
 
         # Pick which task(s) to run for this match.
         applicable = tasks_for_sport(sport)
@@ -842,6 +841,12 @@ class PredictionService:
             if not prediction:
                 raise ValueError(f"No tasks registered for sport={sport!r}")
             return self._response_from_prediction(match_data, prediction, model_version=_MODEL_VERSION)
+
+        # Pin the feature set the task registry declares instead of taking the
+        # newest row of ANY set. A fixture that somehow holds a row from another
+        # sport's set (the fixture-merge incidents show this is possible) must
+        # not feed the ensemble foreign columns.
+        features = self._get_match_features(match_id, feature_set=applicable[0].feature_set)
 
         # Determine the headline task (the one whose response we return).
         headline_task: Optional[TaskSpec] = None

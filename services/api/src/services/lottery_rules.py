@@ -18,9 +18,10 @@ jackpot at 1 in 292,201,338 (= C(69,5) * 26).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, time, timedelta, timezone
 from math import comb
 from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 # Tier labels match lottery_analysis.prize_tier exactly.
 TIER_LABELS = (
@@ -142,6 +143,13 @@ DRAW_WEEKDAYS: Dict[str, frozenset] = {
     "mega_millions": frozenset({1, 4}),  # Tue/Fri
 }
 
+# Draws run at ~22:59 ET (Powerball) and ~23:00 ET (Mega Millions). A line
+# generated after this cutoff belongs to the NEXT draw: the tracked ledger
+# joins target_draw_date to lottery_draws.draw_date (the ET draw date), so a
+# late line must not be filed against a draw whose numbers are about to land.
+DRAW_TZ = ZoneInfo("America/New_York")
+DRAW_CUTOFF_ET = time(22, 0)
+
 
 def rules_for(game: str, draw_date: date) -> Optional[GameEra]:
     """The era in effect for a draw on `draw_date`; None if the date predates
@@ -163,6 +171,47 @@ def current_rules(game: str) -> GameEra:
     if eras is None:
         raise ValueError(f"Unknown lottery game {game!r}")
     return eras[-1]
+
+
+def next_draw_date(game: str, now: Optional[date | datetime] = None) -> Optional[date]:
+    """The next scheduled draw date on/after `now`, in the draw's own ET date.
+
+    The old helper started at ``today + 1 day``, so a daily 13:00 UTC run
+    skipped every draw that fell on the run's own weekday: Powerball's Monday
+    draw was never targeted on Monday, Mega Millions' Tuesday draw never on
+    Tuesday. Because the draw date is the ET date and the draw itself is still
+    ~14 hours away at 13:00 UTC, today's date is a valid target until the ET
+    cutoff (DRAW_CUTOFF_ET, before the 22:59/23:00 ET draws).
+
+    `now` may be a timezone-aware datetime (converted to ET), a naive datetime
+    (treated as UTC), or a bare date (treated as 00:00 ET on that date). A
+    bare date is what the batch generator's tests pass; production callers
+    pass no argument so the current instant decides.
+    """
+    days = DRAW_WEEKDAYS.get(game)
+    if not days:
+        return None
+
+    after_cutoff = False
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if isinstance(now, datetime):
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        local = now.astimezone(DRAW_TZ)
+        today = local.date()
+        after_cutoff = local.time() >= DRAW_CUTOFF_ET
+    else:
+        today = now
+
+    for offset in range(0, 8):
+        candidate = today + timedelta(days=offset)
+        if candidate.weekday() not in days:
+            continue
+        if offset == 0 and after_cutoff:
+            continue
+        return candidate
+    return None
 
 
 def analysis_window_starts(game: str) -> Tuple[date, date]:
@@ -225,3 +274,13 @@ def all_tier_probabilities(era: GameEra) -> Dict[str, float]:
 def jackpot_odds(era: GameEra) -> float:
     """1-in-N odds of the jackpot (N)."""
     return 1.0 / tier_probability(era, era.main_count, True)
+
+
+def any_prize_odds(game: str) -> float:
+    """1-in-N odds of winning ANY prize under the game's current rules.
+
+    Derived from the same combinatorial tier probabilities the EV model uses;
+    no hand-maintained 24.9 / 24.0 constants that silently go stale after a
+    matrix change.
+    """
+    return 1.0 / sum(all_tier_probabilities(current_rules(game)).values())

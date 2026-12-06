@@ -288,6 +288,9 @@ services:
       # session lifetime the frontend decodes from `exp` and enforces
       # client-side; 168 = 7 days.
       - JWT_SECRET=${JWT_SECRET:-dev-secret-change-in-production}
+      # Set true only after confirming JWT_SECRET above is a real secret;
+      # then a production api with the dev default refuses to start.
+      - REQUIRE_STRONG_JWT_SECRET=${REQUIRE_STRONG_JWT_SECRET:-false}
       - JWT_EXPIRATION_HOURS=${JWT_EXPIRATION_HOURS:-168}
       # Third-party data sources used by scripts/.
       - THE_ODDS_API_KEY=${THE_ODDS_API_KEY:-}

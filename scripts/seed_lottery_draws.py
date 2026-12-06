@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import random
 import sys
@@ -26,9 +27,39 @@ from datetime import date, timedelta
 import psycopg2
 from psycopg2.extras import execute_values
 
+
+def _load_rules():
+    """Load lottery_rules by file path (same shim as the fetch scripts: the
+    repo-root `services/` namespace package shadows the api package)."""
+    if "lottery_rules" in sys.modules:
+        return sys.modules["lottery_rules"]
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        "/app/services/api/src/services/lottery_rules.py",
+        os.path.join(here, "..", "services", "api", "src", "services", "lottery_rules.py"),
+    ):
+        if os.path.isfile(candidate):
+            spec = importlib.util.spec_from_file_location("lottery_rules", candidate)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["lottery_rules"] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    raise ImportError("lottery_rules.py not found (container or repo checkout expected)")
+
+
+_RULES = _load_rules()
+# Derive the matrices from the era-aware registry. The old hardcoded
+# mega_millions bonus_max=25 was the pre-Apr-2025 pool and seeded draws the
+# real feed would reject.
 GAMES = {
-    "powerball": {"main_count": 5, "main_max": 69, "bonus_max": 26, "weekdays": {0, 2, 5}},
-    "mega_millions": {"main_count": 5, "main_max": 70, "bonus_max": 25, "weekdays": {1, 4}},
+    game: {
+        "main_count": _RULES.current_rules(game).main_count,
+        "main_max": _RULES.current_rules(game).main_max,
+        "bonus_max": _RULES.current_rules(game).bonus_max,
+        "weekdays": set(_RULES.DRAW_WEEKDAYS[game]),
+    }
+    for game in ("powerball", "mega_millions")
 }
 
 

@@ -2337,6 +2337,72 @@ with the growth-rate driver (WAL) eliminated.
 > lint, `next build`/type-check/lint, 3-lens adversarial review (two
 > medium findings fixed before commit).
 
+> **Update (2026-12-06): correctness/perf pass over the betting + lottery
+> serve paths (shipped 2026-12-06; no prod write yet).** Found and fixed defects that
+> are independent of the closed model levers:
+> (1) **Soccer generator scope**: `generate_recommendations.py` scanned every
+> scheduled match of every sport and its `delete_pending` had no bet_type
+> filter. It now joins `leagues` with `sport='soccer'` and deletes only its
+> own bet_types, so it can no longer withdraw another generator's live picks.
+> Per-match failures are ERRORs and an all-failed run exits 1 instead of a
+> green DAG. (2) **Precompute**: the soccer serve path now pins
+> `feature_set='baseline'` and raises when the ensemble is missing or every
+> attempted match fails (the July constant-prior incident's green-pipeline
+> failure mode); the API predict path pins the task registry's feature_set
+> instead of the newest row of any set; non-finite proba counts as a failure.
+> (3) **Recommendation API**: `match_info.match_id` was the recommendation id
+> (wrong UUID) and
+> `model_probability` was the headline max-class confidence, so a draw pick
+> displayed the favourite's probability. Both fixed; `sport` is populated.
+> (4) **Accumulator**: combined probability now multiplies each selection's
+> own `(EV+1)/odds` (not headline confidence), disabled streams and gate caps
+> are enforced, `max_total_odds` is never exceeded (the old `len<min_legs`
+> branch appended past it), and a total below the requested `min_total_odds`
+> is refused instead of returned. (5) **Decision engine**: unknown
+> `odds_age_hours` is fail-closed (`stale_odds`), matching the generators;
+> `record=true` now fails HTTP 500 when the audit row cannot be written.
+> (6) **Hardening/perf**: API pool 5+10 per worker with 60 s server-side
+> statement/idle-transaction timeouts (the old 10+20 x 4 could exceed
+> Postgres' 100 connections); prediction cache keys include the response
+> variant (`include_explanation`); rate limiter buckets by verified user /
+> client IP instead of the raw (forgeable, unbounded) Authorization header,
+> and prunes stale buckets; `kombu==5.4.2` pinned (the unpinned 5.7.0 vs
+> `redis==5.2.1` restart loop on prod); `tzdata` pinned; the soccer gate
+> consensus is now one odds query per market (a shared per-match rows_cache)
+> instead of one per selection; migration 029 adds the predictions
+> (match/type/created), odds best-price, and pass-ledger indexes; a production
+> api with the dev JWT default can be made a startup refusal by setting
+> `REQUIRE_STRONG_JWT_SECRET=true` (default false until the deploy .env is
+> confirmed to carry a real secret; otherwise CRITICAL log only).
+> (7) **Lottery**: `next_draw_date` starts at today (ET cutoff 22:00) instead
+> of tomorrow, so a 13:00 UTC daily run no longer skips every draw on its own
+> weekday; the batch ledger uses the same era-filtered history as the API
+> (the old query mixed pre-2025 megaball pools and 5/59 Powerball rows);
+> any-prize odds are derived from the rules table; the dev seeder derives its
+> matrices from the rules (it had the stale 1-25 megaball); OLS in the
+> popularity harness uses a pseudo-inverse and reports a rank-deficient
+> design instead of emitting inf/NaN SEs. `lottery_pipeline` is now
+> live-on-creation (a fresh Airflow metadata DB left it paused), and new
+> quarterly `lottery_fit_report` DAG logs the sales/popularity refit for a
+> human; it never edits serving constants.
+> (8) **Disk**: new daily `disk_maintenance` task `prune_bet_decisions`
+> (dry-run by default in the script; the DAG runs `--apply`) keeps `pass`
+> ledger rows 180 days and `bet` rows forever; migration 029's partial index
+> keeps the prune scan off the whole ledger.
+> **Verification:** api suite 217 passed / 19 skipped; data-ingestion unit 52
+> passed; the focused root suites for the touched scripts/tests pass (260
+> passed); full root suite 5,705 passed, 14 skipped, 78 failures all in
+> `test_soccer_repair_runbook.py` from the local git hook refusing the tests'
+> throwaway commits (the same 78 fail on the pre-change tree; CI has no such
+> hook). flake8/black/isort clean on touched files; api mypy clean.
+> **Operator step before/with deploy:** apply
+> `services/data-ingestion/db/migrations/029_serving_path_indexes.sql` (the
+> deploy does not apply prod migrations; the code works without the indexes,
+> just slower). **Still open:** `REQUIRE_STRONG_JWT_SECRET` stays false until
+> the deploy .env is confirmed to have a real JWT secret; prod verification of
+> each fix (distinct soccer probabilities, lottery target date, celery worker
+> health, first ledger prune) is pending deploy.
+
 **Day 1 (production correctness + safety):**
 1. §1.1 serve-bridge fix + loud ensemble failures + canary → verify distinct-probs recover on the next precompute tick.
 2. §1.2 unpause `db_backup_daily`, verify a local dump. B2 wiring same day if keys can be created.

@@ -342,6 +342,7 @@ def recommend_for_match(
     mode we are guarding against."""
     if suppressed is None:
         suppressed = {}
+    consensus_cache: dict = {}
     preds = load_nhl_predictions(cur, match["match_id"])
     if not preds:
         return []
@@ -414,7 +415,9 @@ def recommend_for_match(
         # disagreement.
         market_prob = None
         if gate.max_gap is not None:
-            market_prob = rec_gating.market_consensus_prob(cur, match["match_id"], market_type, row["selection"], line)
+            market_prob = rec_gating.market_consensus_prob(
+                cur, match["match_id"], market_type, row["selection"], line, rows_cache=consensus_cache
+            )
         ok, reason = rec_gating.passes_gate(
             SPORT, bet_type, odds=odds_decimal, ev=ev, model_prob=prob, market_prob=market_prob
         )

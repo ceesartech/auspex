@@ -28,7 +28,7 @@ import json
 import logging
 import os
 import sys
-from datetime import date, timedelta
+from datetime import date
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -66,35 +66,40 @@ GAME_CONFIG = _engine.GAME_CONFIG
 generate_combinations = _engine.generate_combinations
 get_game_config = _engine.get_game_config
 settle = _engine.settle
-
-# Scheduled draw weekdays (Mon=0 … Sun=6): Powerball Mon/Wed/Sat, MM Tue/Fri.
-DRAW_WEEKDAYS = {"powerball": {0, 2, 5}, "mega_millions": {1, 4}}
-# Approx. odds of winning ANY prize, for the honesty anchor in the report.
-ANY_PRIZE_ODDS = {"powerball": 24.9, "mega_millions": 24.0}
+analysis_window_starts = _engine.analysis_window_starts
+any_prize_odds = _engine.any_prize_odds
+next_draw_date = _engine.next_draw_date
 STRATEGIES = ("blend", "statistical", "ev", "hot", "due", "random")
 
 
-def next_draw_date(game: str, today: date) -> date | None:
-    days = DRAW_WEEKDAYS.get(game, set())
-    if not days:
-        return None
-    for i in range(1, 8):
-        d = today + timedelta(days=i)
-        if d.weekday() in days:
-            return d
-    return None
-
-
 def load_draws(cur, game: str, limit: int = 200):
+    """Most-recent-first mains and bonuses, era-filtered exactly as the API
+    service loads them.
+
+    Mixing matrices poisons frequency stats: Mega Millions megaball 25 exists
+    in pre-Apr-2025 draws but is not in today's 1-24 pool, and Powerball's
+    5/59 era is not today's 5/69. The old query took the last 200 rows of any
+    era, so the daily ledger was generated from a different (wrong) history
+    than the one the API showed.
+    """
+    main_start, bonus_start = analysis_window_starts(game)
     cur.execute(
-        "SELECT numbers, bonus_number FROM lottery_draws WHERE game = %s ORDER BY draw_date DESC LIMIT %s",
-        (game, limit),
+        """
+        SELECT numbers, bonus_number, draw_date
+        FROM lottery_draws
+        WHERE game = %s AND draw_date >= %s
+        ORDER BY draw_date DESC
+        LIMIT %s
+        """,
+        (game, main_start, limit),
     )
     rows = cur.fetchall()
-    return [list(r["numbers"]) for r in rows], [r["bonus_number"] for r in rows]
+    main = [list(r["numbers"]) for r in rows]
+    bonus = [r["bonus_number"] for r in rows if r["draw_date"] >= bonus_start]
+    return main, bonus
 
 
-def run_generate(conn, today: date, seed: int | None) -> int:
+def run_generate(conn, today: date | None = None, seed: int | None = None) -> int:
     written = 0
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         for game in GAME_CONFIG:
@@ -232,9 +237,8 @@ def run_report(conn) -> None:
     for r in rows:
         if r["game"] != current_game:
             current_game = r["game"]
-            theo = ANY_PRIZE_ODDS.get(current_game)
-            if theo:
-                print(f"  [{current_game}] theoretical any-prize rate ≈ {100 / theo:.2f}% (1 in {theo})")
+            theo = any_prize_odds(current_game)
+            print(f"  [{current_game}] theoretical any-prize rate ≈ {100 / theo:.2f}% (1 in {theo:.2f})")
         prize_pct = (r["prizes"] / r["n"] * 100) if r["n"] else 0.0
         print(
             f"{r['game']:<14}{r['strategy']:<12}{r['n']:>6}{prize_pct:>8.2f}%"
@@ -263,7 +267,9 @@ def main(argv=None):
         return 2
     with psycopg2.connect(args.database_url) as conn:
         if args.generate:
-            run_generate(conn, date.today(), args.seed)
+            # today=None lets next_draw_date use the current ET instant, which
+            # is what decides whether tonight's draw is still a valid target.
+            run_generate(conn, seed=args.seed)
         else:
             run_settle(conn)
             run_report(conn)

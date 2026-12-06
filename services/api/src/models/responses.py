@@ -44,6 +44,10 @@ class PredictionResponse(BaseModel):
 class RecommendationResponse(BaseModel):
     """Betting recommendation"""
 
+    # `model_probability` starts with pydantic's protected `model_` prefix;
+    # the field name is part of the API contract (see PredictionResponse).
+    model_config = ConfigDict(protected_namespaces=())
+
     recommendation_id: str
     match_info: MatchInfo
     market_type: str
@@ -58,9 +62,13 @@ class RecommendationResponse(BaseModel):
     # where match_info.home_team is the horse and away_team is "Field").
     # None/"" → a team or 1v1 match (the default rendering).
     sport: Optional[str] = None
-    # The model's predicted probability for the recommended selection
-    # (devigged consensus win prob for horse racing; ensemble confidence
-    # for team sports). Lets the card show the prediction behind the bet.
+    # The model's predicted probability for the recommended SELECTION.
+    # Team sports derive it from the rec's own EV and price (p = (EV+1)/odds;
+    # for integer handicap lines the EV includes push mass, so it is a slight
+    # overstatement of the win probability); horse racing uses the de-vigged
+    # consensus win probability. It is NOT the headline market's max-class
+    # confidence, which would show the favourite's probability on a
+    # draw/underdog pick.
     model_probability: Optional[float] = None
 
 

@@ -178,11 +178,16 @@ class _ConsensusCursor:
 
     def execute(self, sql, params=None):
         assert "DISTINCT ON (bookmaker, lower(selection), line)" in sql
-        lines = {params["line"], params["opposite_line"]}
+        # The batched query has no line parameter; it returns every line of
+        # the market and market_consensus_prob filters in Python. The
+        # line-filtered query (no rows_cache) keeps its SQL filter.
+        lines = None
+        if "line" in params:
+            lines = {params["line"], params["opposite_line"]}
         self.rows = [
             {"bookmaker": q.bookmaker, "selection": q.selection, "line": q.line, "odds_decimal": q.odds}
             for q in self.quotes
-            if any(abs(q.line - x) < 1e-9 for x in lines)
+            if (lines is None or any(abs(q.line - x) < 1e-9 for x in lines))
             and q.age_hours is not None
             and q.age_hours <= params["max_age_hours"]
         ]
@@ -245,6 +250,7 @@ class _GeneratorCursor:
         self.probs = probs
         self.quotes = quotes
         self.inserts = []
+        self.consensus_queries = 0
 
     def execute(self, sql, params=None):
         self.sql = sql
@@ -272,6 +278,7 @@ class _GeneratorCursor:
                     }
                 )
         elif "DISTINCT ON (bookmaker, lower(selection), line)" in sql:
+            self.consensus_queries += 1
             c = _ConsensusCursor(self.quotes)
             c.execute(sql, params)
             self.rows = c.rows
@@ -325,6 +332,18 @@ class TestReplayMatchesTheGenerator:
 
     def test_no_probabilities_no_recs(self):
         assert rp.replay_match("m1", {}, [_q("a", "home", -0.5, 2.5, 0.5)], 1000.0, 0.05, 0.10) == ([], {})
+
+
+class TestGeneratorConsensusBatching:
+    def test_one_consensus_query_per_market_not_per_selection(self):
+        """The generator passes a per-match rows_cache, so every AH selection
+        and line of the one market reuses a single odds query."""
+        rng = np.random.default_rng(7)
+        probs = _ah_probs(rng)
+        st = _random_state(rng, lines=(-2.0, -1.75, -1.25, -0.75, -0.5, -0.25, 0.25, 0.75, 1.0, 1.5))
+        cur = _GeneratorCursor(probs, st)
+        gr.recommend_for_match(cur, "m1", 1000.0, 0.05, 0.10)
+        assert cur.consensus_queries == 1
 
 
 # ── Settlement, CLV, stored inputs ───────────────────────────────────

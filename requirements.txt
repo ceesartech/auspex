@@ -1,5 +1,9 @@
 # ── Core ──────────────────────────────────────────────────────────────────────
 python-dotenv==1.0.1
+# IANA tz database for zoneinfo (lottery draw scheduling in ET). Debian slim
+# images do not reliably ship /usr/share/zoneinfo; the Python package makes
+# ZoneInfo("America/New_York") deterministic in the api image.
+tzdata==2025.3
 pydantic==2.9.2
 pydantic-settings==2.6.1
 tenacity==9.0.0
@@ -79,6 +83,13 @@ cryptography==44.0.0
 
 # ── Celery ────────────────────────────────────────────────────────────────────
 celery==5.4.0
+# PINNED DELIBERATELY (2026-12): celery 5.4.0 only requires kombu>=5.3.4,<6,
+# so an unpinned install resolved kombu 5.7.0, which refuses the pinned
+# redis==5.2.1 at worker startup. That put betting-celery-worker in a
+# restart loop on prod (23,600 restarts by 2026-12-02). 5.4.2 is the
+# celery-5.4-era release; it accepts redis>=4.5.2,<6 (5.0.2 excepted). Bump
+# only together with redis and a worker smoke test.
+kombu==5.4.2
 flower==2.0.1
 
 # ── Testing (also in requirements-dev.txt — duplicated intentionally so CI

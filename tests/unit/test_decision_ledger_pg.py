@@ -101,6 +101,27 @@ def sa_session(dsn):
         engine.dispose()
 
 
+def test_migration_029_serving_and_retention_indexes_exist(conn):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT indexname
+            FROM pg_indexes
+            WHERE indexname IN (
+                'idx_predictions_match_type_created',
+                'idx_odds_best_price_lookup',
+                'idx_bet_decisions_pass_evaluated_at'
+            )
+            ORDER BY indexname
+            """
+        )
+        assert [r[0] for r in cur.fetchall()] == [
+            "idx_bet_decisions_pass_evaluated_at",
+            "idx_odds_best_price_lookup",
+            "idx_predictions_match_type_created",
+        ]
+
+
 def test_migration_028_schema_and_no_fks_to_matches_or_teams(conn):
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(

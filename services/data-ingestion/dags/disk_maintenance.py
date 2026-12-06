@@ -18,9 +18,15 @@ handled here, daily, because a weekly pass let a week of growth land at once:
   policy and why `docker image prune --filter until=` was dropped): keeps every
   image a container uses plus the newest 3 deploys' images as the local
   rollback target, removes the rest once 24 h old.
+* prune_bet_decisions: scripts/prune_bet_decisions.py. The append-only
+  decision ledger gains a row for every refused candidate on every 15-minute
+  generator tick, so it is an unbounded writer on the same disk the 2026-11-02
+  incident filled. Keeps accepted (`bet`) rows forever by default and rejects
+  (`pass`) rows for PASS_RETENTION_DAYS; the first run against a ledger younger
+  than the window deletes nothing.
 
-The two tasks are independent: one failing does not skip the other. Both fail
-loudly (non-zero exit → red task → Telegram via notify_failure); neither
+The three tasks are independent: one failing does not skip the others. All
+fail loudly (non-zero exit → red task → Telegram via notify_failure); none
 swallows an error.
 
 The weekly docker_maintenance DAG keeps the build-cache and B2 modal-artifact
@@ -39,6 +45,9 @@ AIRFLOW_LOG_DIR = "/opt/airflow/logs"
 TASK_LOG_RETENTION_DAYS = 14
 KEEP_DEPLOYS = 3
 IMAGE_GRACE_HOURS = 24
+# Rejected-decision audit rows; accepted-bet rows are kept forever.
+PASS_RETENTION_DAYS = 180
+DOCKER_EXEC = "docker compose -f /opt/auspex/docker-compose.yml exec -T api"
 
 
 def task_log_prune_command(log_dir: str = AIRFLOW_LOG_DIR, days: int = TASK_LOG_RETENTION_DAYS) -> str:
@@ -92,7 +101,7 @@ with DAG(
     dag_id="disk_maintenance",
     description=(
         f"Daily: Airflow task logs > {TASK_LOG_RETENTION_DAYS} d; docker images except in-use + newest "
-        f"{KEEP_DEPLOYS} deploys"
+        f"{KEEP_DEPLOYS} deploys; bet_decisions pass rows > {PASS_RETENTION_DAYS} d"
     ),
     default_args=default_args,
     start_date=datetime(2026, 11, 1),
@@ -117,6 +126,17 @@ with DAG(
         bash_command=(
             "python /opt/auspex/scripts/prune_docker_images.py --apply "
             f"--keep-deploys {KEEP_DEPLOYS} --grace-hours {IMAGE_GRACE_HOURS}"
+        ),
+        execution_timeout=timedelta(minutes=30),
+    )
+
+    # Batches are committed separately inside the script, so this timeout can
+    # interrupt a long prune without losing the counts already deleted.
+    prune_bet_decisions = BashOperator(
+        task_id="prune_bet_decisions",
+        bash_command=(
+            f"{DOCKER_EXEC} python /app/scripts/prune_bet_decisions.py --apply "
+            f"--pass-retention-days {PASS_RETENTION_DAYS}"
         ),
         execution_timeout=timedelta(minutes=30),
     )

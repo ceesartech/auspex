@@ -4,7 +4,7 @@ Apr-2025 Mega Millions game change."""
 
 import importlib.util
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -17,7 +17,9 @@ _spec.loader.exec_module(lottery_rules)
 
 all_tier_probabilities = lottery_rules.all_tier_probabilities
 analysis_window_starts = lottery_rules.analysis_window_starts
+any_prize_odds = lottery_rules.any_prize_odds
 current_rules = lottery_rules.current_rules
+next_draw_date = lottery_rules.next_draw_date
 jackpot_odds = lottery_rules.jackpot_odds
 rules_for = lottery_rules.rules_for
 tier_probability = lottery_rules.tier_probability
@@ -105,3 +107,34 @@ class TestAnalysisWindows:
     def test_powerball_both_from_2015(self):
         main_start, bonus_start = analysis_window_starts("powerball")
         assert main_start == bonus_start == date(2015, 10, 7)
+
+
+class TestNextDrawDate:
+    """A daily 13:00 UTC run is ~09:00 ET, hours before a draw on the SAME ET
+    date. The scheduler must include that date; the old +1-day scan skipped
+    every draw that fell on the run's own weekday."""
+
+    def test_includes_today_before_the_et_cutoff(self):
+        # Monday 2026-08-03 13:00 UTC == 09:00 ET: Powerball draws tonight.
+        now = datetime(2026, 8, 3, 13, 0, tzinfo=timezone.utc)
+        assert next_draw_date("powerball", now) == date(2026, 8, 3)
+
+    def test_skips_today_after_the_draw_has_gone_off(self):
+        # Monday 23:30 ET (Tuesday 03:30 UTC): Monday's draw is over.
+        now = datetime(2026, 8, 4, 3, 30, tzinfo=timezone.utc)
+        assert next_draw_date("powerball", now) == date(2026, 8, 5)
+
+    def test_bare_date_is_treated_as_the_start_of_that_et_day(self):
+        assert next_draw_date("mega_millions", date(2026, 8, 4)) == date(2026, 8, 4)
+
+    def test_naive_datetime_is_treated_as_utc(self):
+        assert next_draw_date("mega_millions", datetime(2026, 8, 4, 13, 0)) == date(2026, 8, 4)
+
+    def test_unknown_game_has_no_draw_date(self):
+        assert next_draw_date("euromillions") is None
+
+
+def test_any_prize_odds_is_derived_from_the_current_tier_table():
+    # Published any-prize figures are 1 in ~24.87 (PB) and ~23 (MM post-2025).
+    assert any_prize_odds("powerball") == pytest.approx(24.87, rel=0.01)
+    assert any_prize_odds("mega_millions") == pytest.approx(23.0, rel=0.02)

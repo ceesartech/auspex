@@ -89,6 +89,23 @@ class TestDecisionEngine:
         assert res.decision == "pass"
         assert res.reject_reason == "stale_odds"
 
+    def test_rejects_an_unknown_odds_age_fail_closed(self):
+        from services.decision_engine import BetCandidate, evaluate_bet
+
+        cand = BetCandidate(
+            sport="soccer",
+            bet_type="1x2",
+            selection="home",
+            odds_decimal=2.20,
+            model_prob=0.52,
+            market_consensus_prob=0.47,
+            odds_age_hours=None,
+        )
+        res = evaluate_bet(cand, bankroll=1000.0)
+
+        assert res.decision == "pass"
+        assert res.reject_reason == "stale_odds"
+
     def test_rejects_boundary_max_odds(self):
         from services.decision_engine import BetCandidate, evaluate_bet
 
@@ -411,6 +428,7 @@ class TestAccumulatorFixes:
             mock_row(
                 recommendation_id=uuid.uuid4(),
                 match_id=shared_match,
+                sport="soccer",
                 match_date=datetime(2026, 12, 10, 15, 0),
                 league_name="Premier League",
                 home_team="Arsenal",
@@ -428,6 +446,7 @@ class TestAccumulatorFixes:
             mock_row(
                 recommendation_id=uuid.uuid4(),
                 match_id=shared_match,  # duplicate match MUST be skipped
+                sport="soccer",
                 match_date=datetime(2026, 12, 10, 15, 0),
                 league_name="Premier League",
                 home_team="Arsenal",
@@ -445,6 +464,7 @@ class TestAccumulatorFixes:
             mock_row(
                 recommendation_id=uuid.uuid4(),
                 match_id=other_match,
+                sport="soccer",
                 match_date=datetime(2026, 12, 10, 18, 0),
                 league_name="La Liga",
                 home_team="Barcelona",
@@ -477,7 +497,9 @@ class TestAccumulatorFixes:
         mock_db.execute.side_effect = side_effect
 
         svc = RecommendationService(mock_db)
-        acc = svc.build_accumulator(min_legs=2, max_legs=5)
+        # The threshold now measures each selection's own p (0.54 / 0.57
+        # here), not the joined headline max-class confidence (0.80).
+        acc = svc.build_accumulator(min_legs=2, max_legs=5, confidence_threshold=0.50)
 
         assert len(acc.legs) == 2
         assert len({leg.match_info.match_id for leg in acc.legs}) == 2

@@ -184,6 +184,13 @@ def compute_policy_version() -> str:
     return hashlib.sha256(blob).hexdigest()[:12]
 
 
+def gate_for(sport: str, bet_type: str) -> rec_gating.MarketGate:
+    """Public re-export of the rec_gating policy lookup for serving-layer
+    callers (the recommendations service uses it to keep stale pending recs
+    from disabled streams out of an accumulator)."""
+    return rec_gating.gate_for(sport, bet_type)
+
+
 def _effective_gate(
     sport: str,
     bet_type: str,
@@ -288,8 +295,13 @@ def evaluate_bet(
         f"stream_disabled:{sport}:{bet_type}",
     )
 
-    # 2. Odds freshness (if caller provided quote age)
-    if candidate.odds_age_hours is not None:
+    # 2. Odds freshness. Unknown age is a REJECT, matching the batch
+    # generators' is_stale_odds(None) == True: "we cannot measure it" is not
+    # "it is fresh". The generators always supply the age; an API caller that
+    # has just seen the price can pass 0.
+    if candidate.odds_age_hours is None:
+        _record("odds_freshness", False, "stale_odds", observed=None, threshold=eff_max_age)
+    else:
         fresh = float(candidate.odds_age_hours) <= eff_max_age
         _record(
             "odds_freshness",

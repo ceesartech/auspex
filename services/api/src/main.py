@@ -4,7 +4,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 
-from config import settings
+from config import DEV_JWT_SECRET, jwt_secret_issue, settings
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,7 +30,22 @@ async def lifespan(app: FastAPI):
     """Application lifespan manager"""
     # Startup
     logger.info("Starting Auspex API...")
-    logger.info(f"Environment: {settings.API_VERSION}")
+    logger.info("Environment: %s (api %s)", settings.ENVIRONMENT, settings.API_VERSION)
+
+    # A production API signing JWTs with the committed dev default lets anyone
+    # with repo access mint valid tokens. By default this is a CRITICAL log,
+    # not a refusal: an unverified deploy must not be taken down by the guard.
+    # Once REQUIRE_STRONG_JWT_SECRET is true (after the operator confirms the
+    # deploy .env has a real secret), the same condition refuses startup.
+    issue = jwt_secret_issue(settings.JWT_SECRET, settings.ENVIRONMENT)
+    if issue:
+        insecure_default = settings.ENVIRONMENT == "production" and settings.JWT_SECRET == DEV_JWT_SECRET
+        if insecure_default and settings.REQUIRE_STRONG_JWT_SECRET:
+            raise RuntimeError(issue + " (REQUIRE_STRONG_JWT_SECRET=true)")
+        if insecure_default:
+            logger.critical(issue)
+        else:
+            logger.warning(issue)
 
     # Load ML models into the process-wide registry. Subsequent requests
     # reuse the loaded artifacts instead of re-reading joblib pickles.

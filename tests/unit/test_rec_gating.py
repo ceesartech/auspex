@@ -316,12 +316,12 @@ def test_consensus_ignores_live_rows():
 
 def test_consensus_parses_line_out_of_display_selection():
     rows = [
-        _odds_row("alpha", "over", 1.90),
-        _odds_row("alpha", "under", 1.95),
-        _odds_row("bravo", "over", 1.87),
-        _odds_row("bravo", "under", 2.00),
-        _odds_row("charlie", "over", 1.92),
-        _odds_row("charlie", "under", 1.93),
+        _odds_row("alpha", "over", 1.90, line=2.5),
+        _odds_row("alpha", "under", 1.95, line=2.5),
+        _odds_row("bravo", "over", 1.87, line=2.5),
+        _odds_row("bravo", "under", 2.00, line=2.5),
+        _odds_row("charlie", "over", 1.92, line=2.5),
+        _odds_row("charlie", "under", 1.93, line=2.5),
     ]
     cur = FakeCursor(rows)
     got = rg.market_consensus_prob(cur, "m", "over_under", "over_2.5")
@@ -333,6 +333,32 @@ def test_consensus_parses_line_out_of_display_selection():
         "max_age_hours": rg.MAX_ODDS_AGE_HOURS,
     }
     assert got == pytest.approx(0.5086385262167635, abs=1e-10)
+
+
+def test_consensus_batches_one_query_per_market_and_filters_lines():
+    """A shared rows_cache runs ONE query for the whole market, and the Python
+    grouping must still separate the 2.5 line from a 3.5 distractor."""
+    rows = [
+        _odds_row("alpha", "over", 1.90, line=2.5),
+        _odds_row("alpha", "under", 1.95, line=2.5),
+        _odds_row("bravo", "over", 1.87, line=2.5),
+        _odds_row("bravo", "under", 2.00, line=2.5),
+        _odds_row("charlie", "over", 1.92, line=2.5),
+        _odds_row("charlie", "under", 1.93, line=2.5),
+        # Rows the batched query also returns but the target group must ignore.
+        _odds_row("alpha", "over", 3.10, line=3.5),
+        _odds_row("alpha", "under", 1.40, line=3.5),
+    ]
+    cur = FakeCursor(rows)
+    cache: dict = {}
+    over = rg.market_consensus_prob(cur, "m", "over_under", "over_2.5", rows_cache=cache)
+    under = rg.market_consensus_prob(cur, "m", "over_under", "under_2.5", rows_cache=cache)
+
+    assert cur.executions == 1  # second selection reused the cached rows
+    assert cache  # keyed by (match, market, max age)
+    assert "line" not in cur.params  # the batched SQL is not line-filtered
+    assert over is not None and under is not None
+    assert over + under == pytest.approx(1.0, abs=1e-9)
 
 
 def test_consensus_accepts_bare_selection_plus_explicit_line():

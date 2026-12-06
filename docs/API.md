@@ -172,28 +172,40 @@ Authorization: Bearer <token>
 | Parameter | Type | Description |
 |---|---|---|
 | `confidence_level` | string | `LOW`, `MEDIUM`, `HIGH`, `VERY_HIGH` |
-| `market_type` | string | `1X2`, `over_under_2.5`, `btts`, `asian_handicap` |
-| `active_only` | boolean | Default `true` — exclude resolved bets |
-| `limit` | integer | Default: 20, max: 100 |
+| `market_type` | string | `1x2`, `over_under`, `btts`, `asian_handicap`, `win` (horse racing) |
+| `min_odds` | float | Minimum decimal price |
+| `max_odds` | float | Maximum decimal price |
+| `limit` | integer | Default: 20, max: 2000 |
+
+Each item's `match_info.match_id` is the **match** id (not the
+recommendation id), and `model_probability` is the model probability of the
+recommended SELECTION (derived as `(expected_value + 1) / recommended_odds`
+for team sports; the de-vigged consensus win probability for horse racing).
+It is not the headline market's max-class confidence.
 
 **Response 200:**
 ```json
 [
   {
-    "recommendation_id": 99,
-    "match_id": 5678,
-    "predicted_outcome": "home_win",
-    "recommended_outcome": "home_win",
+    "recommendation_id": "5f0c2b7e-...",
+    "match_info": {
+      "match_id": "9a1d4c3f-...",
+      "league_name": "Premier League",
+      "home_team": "Arsenal",
+      "away_team": "Chelsea",
+      "match_date": "2026-03-10T15:00:00Z",
+      "venue": "Emirates Stadium"
+    },
+    "market_type": "1x2",
+    "outcome": "home",
     "recommended_odds": 1.85,
     "recommended_stake": 25.00,
-    "kelly_fraction": 0.025,
     "expected_value": 0.043,
-    "confidence": 0.72,
-    "confidence_level": "HIGH",
-    "market_type": "1X2",
-    "bookmaker": "Bet365",
-    "is_active": true,
-    "expires_at": "2026-03-10T15:00:00Z"
+    "confidence_level": "high",
+    "reasoning": "Model 56.4% vs implied 54.1% @ 1.85 (Bet365); EV +4.3%, ...",
+    "expires_at": "2026-03-10T15:00:00Z",
+    "sport": "soccer",
+    "model_probability": 0.564
   }
 ]
 ```
@@ -498,6 +510,12 @@ Returns `"decision"` (`"bet"` or `"pass"`), ordered per-rule `checks`,
 `reject_reason`, EV, edge gap, quarter-Kelly stake bounded by
 `MAX_STAKE_FRACTION`, `policy_version`, and optional `decision_id` when
 `record=true`.
+
+`odds_age_hours` is fail-closed: omitting it (unknown quote age) returns
+`"pass"` with `reject_reason="stale_odds"`, matching the batch generators.
+Pass `0` when the price was just observed. With `record=true`, a failed ledger
+insert returns HTTP 500 instead of a 200 with a null `decision_id`; a portfolio
+record that partially fails reports how many rows were written.
 
 ### Evaluate a portfolio slate
 
