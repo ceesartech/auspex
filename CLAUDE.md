@@ -36,8 +36,10 @@ roadmap with an execution log. Its §7 log tells you what's done vs open.
 3. **Silent failure is the enemy.** The worst incident this system had (a month of constant-prior
    soccer predictions) was caused by a swallowed exception. Prefer loud failures, canaries, and
    `logger.error` with context over bare `except: pass`.
-4. **Commits:** attribute to the user's GitHub account only — **no `Co-Authored-By` trailers**.
-   Direct-to-`main` is the workflow (no PRs); push when the work is verified.
+4. **Commits and pull requests:** attribute commits to the user's GitHub account only, with
+   **no `Co-Authored-By` trailers**. Work on a feature branch, push it when the work is
+   verified, and open a pull request into `main`. **Never push to `main` directly.** A merge
+   into `main` deploys to production (see below), so leave the merge to the operator.
 
 ## Prod access & deploy
 
@@ -59,8 +61,10 @@ docker compose exec -T postgres sh -c 'psql -U \"\$POSTGRES_USER\" -d \"\$POSTGR
 docker compose exec -T airflow-scheduler airflow dags list-runs <dag_id> -o json
 ```
 
-**Deploy = push to `main`.** CI builds `ghcr.io/ceesartech/auspex/{api,airflow,frontend}` and
-runs `scripts/deploy_remote.sh` on the VM. Crucially: **`scripts/` and `services/` are
+**Deploy = merging a pull request into `main`.** A pull request runs only the lint, frontend
+and test jobs. The merge lands on `main`, and only then does CI build
+`ghcr.io/ceesartech/auspex/{api,airflow,frontend}` and run `scripts/deploy_remote.sh` on the
+VM. Crucially: **`scripts/` and `services/` are
 bind-mounted**, so a `git pull` on the VM hot-updates batch scripts, training code, and DAGs
 immediately — but the **api/frontend/airflow images** only change when CI rebuilds them (and a
 running uvicorn needs an api restart to reload Python). Never `docker compose up -d <svc>`
