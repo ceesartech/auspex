@@ -342,10 +342,13 @@ there is no Kubernetes/Terraform (the GKE-era manifests were removed 2026-07).
 Full instructions in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Summary:
 
 ```bash
-# Deploy = push to main. CI (.github/workflows/ci-cd.yaml) builds the
+# Deploy = merge a pull request into main. Changes go through a feature branch
+# and a pull request; nobody pushes main directly. Once the merge lands on main,
+# CI (.github/workflows/ci-cd.yaml) builds the
 # ghcr.io/ceesartech/auspex/{api,airflow,frontend} images and runs
 # scripts/deploy_remote.sh on the VM (git pull → docker compose pull → up -d).
-git push origin main
+git push -u origin my-feature-branch
+gh pr create --base main
 
 # Manual/first-time on the VM:
 cd /opt/auspex
