@@ -329,6 +329,8 @@ services:
       - BACKUP_S3_BUCKET=${BACKUP_S3_BUCKET:-}
       - BACKUP_S3_PREFIX=${BACKUP_S3_PREFIX:-postgres/}
       - BACKUP_S3_ENDPOINT_URL=${BACKUP_S3_ENDPOINT_URL:-}
+      - BACKUP_MLFLOW_DB_PATH=${BACKUP_MLFLOW_DB_PATH:-}
+      - BACKUP_MLFLOW_S3_PREFIX=${BACKUP_MLFLOW_S3_PREFIX:-mlflow/}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
@@ -357,6 +359,9 @@ services:
       # owned by UID 1000 (appuser) so the in-container pg_dump
       # can write to it: `sudo chown -R 1000:1000 /opt/auspex/backups`.
       - ./backups:/app/backups
+      # Mount MLflow volume so optional SQLite backup (BACKUP_MLFLOW_DB_PATH=/mlflow/mlflow.db)
+      # can safely read WAL sidecars via sqlite3.Connection.backup().
+      - mlflow_data:/mlflow
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:

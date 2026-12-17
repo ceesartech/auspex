@@ -58,8 +58,10 @@ unset; 2 the offsite upload failed (local dump kept; a later run's
 rotation uploads it); 3 the dump and upload succeeded but rotation kept
 a dump it would have deleted (see the ERROR lines); 4 a setting is
 invalid (BACKUP_LOCAL_KEEP / BACKUP_LOCAL_RETENTION or their flags) —
-no dump was taken. A mistyped command-line flag is an argparse usage
-error, which also exits 2 but prints "usage:"; the DAG passes no flags.
+no dump was taken; 5 PostgreSQL backup/upload/rotation succeeded, but
+the optional MLflow SQLite backup, upload, or rotation failed. A mistyped
+command-line flag is an argparse usage error, which also exits 2 but
+prints "usage:"; the DAG passes no flags.
 
 Restore (full DR, see OPERATIONS.md for details):
     pg_restore -h HOST -U USER -d betting_system --clean --if-exists \\
@@ -73,6 +75,9 @@ Env vars consumed:
                                 (default 3; ignored without B2)
     BACKUP_S3_BUCKET          — optional; enables S3/B2 upload
     BACKUP_S3_PREFIX          — optional; key prefix (default "postgres/")
+    BACKUP_MLFLOW_DB_PATH     - optional; path to MLflow SQLite DB
+    BACKUP_MLFLOW_S3_PREFIX   - optional; S3 key prefix for MLflow
+                                snapshots (default "mlflow/")
     BACKUP_S3_ENDPOINT_URL    — optional; B2/Hetzner/Wasabi endpoint
                                 (region auto-derived from the host)
     AWS_ACCESS_KEY_ID         — B2 keyID (or AWS access key)
@@ -167,13 +172,20 @@ def run_pg_dump(database_url: str, output_path: Path) -> None:
 
 def backup_mlflow_sqlite(mlflow_db_path: Path, output_gz_path: Path) -> None:
     """Create a consistent online snapshot of an MLflow SQLite DB via
-    sqlite3.Connection.backup(), then gzip it to output_gz_path."""
+    sqlite3.Connection.backup(), then atomically gzip it to output_gz_path."""
     if not mlflow_db_path.is_file():
         raise FileNotFoundError(f"MLflow SQLite DB not found: {mlflow_db_path}")
 
     fd, tmp_name = tempfile.mkstemp(dir=str(output_gz_path.parent), prefix=".mlflow-", suffix=".sqlite")
     os.close(fd)
     tmp_sqlite = Path(tmp_name)
+    os.chmod(tmp_sqlite, 0o600)
+
+    gz_fd, tmp_gz_name = tempfile.mkstemp(dir=str(output_gz_path.parent), prefix=".mlflow-", suffix=".sqlite.gz.tmp")
+    os.close(gz_fd)
+    tmp_gz = Path(tmp_gz_name)
+    os.chmod(tmp_gz, 0o600)
+
     src_conn = None
     dst_conn = None
     try:
@@ -185,14 +197,12 @@ def backup_mlflow_sqlite(mlflow_db_path: Path, output_gz_path: Path) -> None:
         src_conn.close()
         src_conn = None
 
-        with tmp_sqlite.open("rb") as f_in, gzip.open(output_gz_path, "wb") as f_out:
-            shutil.copyfileobj(f_in, f_out)
+        with tmp_sqlite.open("rb") as f_in, tmp_gz.open("wb") as raw_out:
+            with gzip.GzipFile(fileobj=raw_out, mode="wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+        os.replace(tmp_gz, output_gz_path)
         size_kb = output_gz_path.stat().st_size / 1024
         logger.info("MLflow SQLite backup complete: %s (%.1f KB)", output_gz_path, size_kb)
-    except Exception:
-        if output_gz_path.exists():
-            output_gz_path.unlink()
-        raise
     finally:
         if dst_conn is not None:
             dst_conn.close()
@@ -200,6 +210,8 @@ def backup_mlflow_sqlite(mlflow_db_path: Path, output_gz_path: Path) -> None:
             src_conn.close()
         if tmp_sqlite.exists():
             tmp_sqlite.unlink()
+        if tmp_gz.exists():
+            tmp_gz.unlink()
 
 
 def _derive_region(endpoint_url: Optional[str]) -> Optional[str]:
@@ -289,12 +301,12 @@ def s3_key_for(prefix: str, filename: str) -> str:
     return f"{prefix.rstrip('/')}/{filename}"
 
 
-def local_dumps(local_dir: Path, db_name: str) -> list[tuple[datetime, Path]]:
+def local_dumps(local_dir: Path, db_name: str, suffix: str = ".dump") -> list[tuple[datetime, Path]]:
     """This database's dumps in local_dir, newest first, ordered by the
     UTC stamp in the name. Only files named exactly
-    <db_name>-YYYY-MM-DDTHHMMSSZ.dump count: audit CSVs, archives and
+    <db_name>-YYYY-MM-DDTHHMMSSZ<suffix> count: audit CSVs, archives and
     other databases' dumps are never rotation candidates."""
-    pattern = re.compile(re.escape(db_name) + r"-(\d{4}-\d{2}-\d{2}T\d{6}Z)\.dump")
+    pattern = re.compile(re.escape(db_name) + r"-(\d{4}-\d{2}-\d{2}T\d{6}Z)" + re.escape(suffix))
     out: list[tuple[datetime, Path]] = []
     for f in local_dir.iterdir():
         m = pattern.fullmatch(f.name)
@@ -388,6 +400,7 @@ def rotate_local_backups(
     s3_endpoint_url: Optional[str] = None,
     s3_client_factory=None,
     now: Optional[datetime] = None,
+    file_suffix: str = ".dump",
 ) -> tuple[list[Path], list[Path]]:
     """Apply the LOCAL ROTATION rules (module docstring). Returns
     (deleted, kept_with_error): kept_with_error are dumps the rules
@@ -397,7 +410,7 @@ def rotate_local_backups(
     if keep < 1:
         raise ValueError(f"keep must be >= 1, got {keep}")
     now = now or datetime.now(timezone.utc)
-    dumps = local_dumps(local_dir, db_name)
+    dumps = local_dumps(local_dir, db_name, suffix=file_suffix)
     if s3_bucket:
         planned = plan_rotation(dumps, current=current, now=now, retention_days=retention_days, keep=keep)
     else:
@@ -468,6 +481,7 @@ def rotate_local_backups(
 
 
 EXIT_BAD_SETTING = 4
+EXIT_MLFLOW_FAILED = 5
 
 
 def parse_setting(name: str, value: object, minimum: int) -> int:
@@ -533,6 +547,11 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
         help="Optional path to MLflow SQLite DB (env BACKUP_MLFLOW_DB_PATH). Unset = skipped.",
     )
     parser.add_argument(
+        "--mlflow-s3-prefix",
+        default=os.environ.get("BACKUP_MLFLOW_S3_PREFIX", "mlflow/"),
+        help="S3 key prefix for MLflow SQLite snapshots (env BACKUP_MLFLOW_S3_PREFIX, default mlflow/).",
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -571,19 +590,6 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
             local_path.unlink()
         return 1
 
-    mlflow_db_raw = (args.mlflow_db or "").strip()
-    mlflow_path: Optional[Path] = None
-    if mlflow_db_raw:
-        mlflow_filename = f"mlflow-{ts}.sqlite.gz"
-        mlflow_path = local_dir / mlflow_filename
-        try:
-            backup_mlflow_sqlite(Path(mlflow_db_raw), mlflow_path)
-        except Exception as e:
-            logger.error("Backup failed during MLflow SQLite backup: %s", e)
-            if mlflow_path.exists():
-                mlflow_path.unlink()
-            return 1
-
     # Upload to S3 if configured. Track failure so a broken OFFSITE
     # backup surfaces as a non-zero exit — otherwise the Airflow DAG
     # would show green while only the local copy exists, defeating the
@@ -602,13 +608,6 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
                 e,
             )
             s3_failed = True
-        if mlflow_path is not None:
-            mlflow_s3_key = s3_key_for(args.s3_prefix, mlflow_path.name)
-            try:
-                upload_to_s3(mlflow_path, args.s3_bucket, mlflow_s3_key, args.s3_endpoint_url)
-            except Exception as e:
-                logger.error("MLflow S3 upload FAILED (local snapshot retained): %s", e)
-                s3_failed = True
     elif args.s3_bucket:
         logger.warning(
             "--skip-upload: %s is not in B2 yet; a later run's rotation uploads it before deleting it.", filename
@@ -631,6 +630,46 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
     )
     logger.info("Rotation: %d old backup(s) deleted, %d kept on an ERROR.", len(deleted), len(kept))
 
+    # Optional MLflow SQLite snapshot runs AFTER Postgres upload and rotation
+    # so an MLflow failure never blocks Postgres offsite DR or rotation.
+    mlflow_db_raw = (args.mlflow_db or "").strip()
+    mlflow_failed = False
+    if mlflow_db_raw:
+        mlflow_filename = f"mlflow-{ts}.sqlite.gz"
+        mlflow_path = local_dir / mlflow_filename
+        try:
+            backup_mlflow_sqlite(Path(mlflow_db_raw), mlflow_path)
+        except Exception as e:
+            logger.error("Backup failed during MLflow SQLite backup: %s", e)
+            mlflow_failed = True
+        else:
+            if args.s3_bucket and not args.skip_upload:
+                mlflow_s3_key = s3_key_for(args.mlflow_s3_prefix, mlflow_path.name)
+                try:
+                    upload_to_s3(mlflow_path, args.s3_bucket, mlflow_s3_key, args.s3_endpoint_url)
+                except Exception as e:
+                    logger.error("MLflow S3 upload FAILED (local snapshot retained): %s", e)
+                    mlflow_failed = True
+            mlflow_deleted, mlflow_kept = rotate_local_backups(
+                local_dir,
+                "mlflow",
+                current=mlflow_path,
+                retention_days=retention_days,
+                keep=local_keep,
+                s3_bucket=args.s3_bucket,
+                s3_prefix=args.mlflow_s3_prefix,
+                s3_endpoint_url=args.s3_endpoint_url,
+                now=now,
+                file_suffix=".sqlite.gz",
+            )
+            logger.info(
+                "MLflow rotation: %d old snapshot(s) deleted, %d kept on an ERROR.",
+                len(mlflow_deleted),
+                len(mlflow_kept),
+            )
+            if mlflow_kept:
+                mlflow_failed = True
+
     if s3_failed:
         logger.error(
             "Backup run completed with a FAILED offsite upload — local "
@@ -647,6 +686,12 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
             ", ".join(f.name for f in kept),
         )
         return 3
+    if mlflow_failed:
+        logger.error(
+            "PostgreSQL backup completed, but MLflow SQLite backup/upload/rotation failed (exit %d).",
+            EXIT_MLFLOW_FAILED,
+        )
+        return EXIT_MLFLOW_FAILED
 
     logger.info("Backup run complete.")
     return 0

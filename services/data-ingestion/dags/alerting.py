@@ -29,6 +29,8 @@ def notify_failure(context: dict) -> None:
     """Airflow on_failure_callback. Posts a compact failure summary to
     Telegram. Best-effort: any error here is swallowed (logged) so it
     can't break Airflow's own failure handling."""
+    dag_id = "?"
+    task_id = "?"
     try:
         ti = context.get("task_instance")
         dag = context.get("dag")
@@ -83,5 +85,36 @@ def notify_failure(context: dict) -> None:
         )
         resp.raise_for_status()
         logger.info("Airflow failure alert sent for %s.%s", dag_id, task_id)
-    except Exception as exc:  # noqa: BLE001 — callback must never raise
-        logger.warning("Airflow failure alert failed to send: %s", exc)
+    except requests.HTTPError as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning(
+            "Airflow failure alert failed to send: %s (status=%s, dag=%s, task=%s)",
+            type(exc).__name__,
+            status_code,
+            dag_id,
+            task_id,
+        )
+    except requests.RequestException as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code is not None:
+            logger.warning(
+                "Airflow failure alert failed to send: %s (status=%s, dag=%s, task=%s)",
+                type(exc).__name__,
+                status_code,
+                dag_id,
+                task_id,
+            )
+        else:
+            logger.warning(
+                "Airflow failure alert failed to send: %s (dag=%s, task=%s)",
+                type(exc).__name__,
+                dag_id,
+                task_id,
+            )
+    except Exception as exc:  # noqa: BLE001 - callback must never raise
+        logger.warning(
+            "Airflow failure alert failed to send: %s (dag=%s, task=%s)",
+            type(exc).__name__,
+            dag_id,
+            task_id,
+        )

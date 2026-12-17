@@ -5,8 +5,8 @@ import logging
 import time
 from contextlib import asynccontextmanager
 
+import psycopg2
 from config import DEV_JWT_SECRET, jwt_secret_issue, settings
-from database import engine
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +19,6 @@ from redis import Redis
 from routes import accuracy, decisions, lottery, matches
 from routes import models as model_routes
 from routes import odds, predictions, races, recommendations, user, websocket
-from sqlalchemy import text
 
 # Configure logging
 logging.basicConfig(
@@ -125,14 +124,26 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
-READINESS_TIMEOUT_SECONDS = 2.0
+READINESS_TIMEOUT_SECONDS = 2
+READINESS_STATEMENT_TIMEOUT_MS = 2000
+READINESS_MAX_CONCURRENCY = 4
+_readiness_semaphore = asyncio.Semaphore(READINESS_MAX_CONCURRENCY)
 
 
 def _check_postgres() -> bool:
-    """Verify PostgreSQL connectivity with SELECT 1."""
-    with engine.connect() as conn:
-        conn.execute(text("SELECT 1"))
-    return True
+    """Verify PostgreSQL connectivity with SELECT 1 on a dedicated short-lived connection."""
+    conn = psycopg2.connect(
+        settings.DATABASE_URL,
+        connect_timeout=READINESS_TIMEOUT_SECONDS,
+        options=f"-c statement_timeout={READINESS_STATEMENT_TIMEOUT_MS}",
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        return True
+    finally:
+        conn.close()
 
 
 def _check_redis() -> bool:
@@ -173,10 +184,21 @@ async def health_check():
 @app.get("/ready", status_code=status.HTTP_200_OK)
 async def readiness_check():
     """Readiness check endpoint verifying Postgres and Redis connectivity"""
-    pg_status, redis_status = await asyncio.gather(
-        _run_check("postgres", _check_postgres),
-        _run_check("redis", _check_redis),
-    )
+    acquired = False
+    try:
+        await asyncio.wait_for(_readiness_semaphore.acquire(), timeout=READINESS_TIMEOUT_SECONDS)
+        acquired = True
+        pg_status, redis_status = await asyncio.gather(
+            _run_check("postgres", _check_postgres),
+            _run_check("redis", _check_redis),
+        )
+    except asyncio.TimeoutError:
+        logger.warning("Readiness check concurrency cap reached")
+        pg_status, redis_status = "unavailable", "unavailable"
+    finally:
+        if acquired:
+            _readiness_semaphore.release()
+
     checks = {"postgres": pg_status, "redis": redis_status}
     all_ok = pg_status == "ok" and redis_status == "ok"
     payload = {

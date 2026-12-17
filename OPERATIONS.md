@@ -31,11 +31,16 @@ at 02:00 UTC every day. The script:
    earlier wrapper's pre-write dump leaves the VM within hours: a reversal
    that needs a dump older than the newest 3 downloads it from B2 first
    (restore option b below, with that dump's key instead of the newest).
-4. Optionally, when `BACKUP_MLFLOW_DB_PATH` (or `--mlflow-db`) is set, takes
-   an online-safe snapshot of the MLflow SQLite database via
-   `sqlite3.Connection.backup()`, writes `mlflow-YYYY-MM-DDTHHMMSSZ.sqlite.gz`
-   to the backup directory, and uploads/HEAD-verifies it to B2 when
-   `BACKUP_S3_BUCKET` is configured.
+4. Optionally, when `BACKUP_MLFLOW_DB_PATH` (or `--mlflow-db`) is set
+   (e.g. `BACKUP_MLFLOW_DB_PATH=/mlflow/mlflow.db` in `.env`, using the
+   `mlflow_data:/mlflow` volume mounted on `api`), runs after the PostgreSQL
+   dump, upload, and rotation complete: takes an online-safe snapshot of the
+   MLflow SQLite database via `sqlite3.Connection.backup()`, atomically writes
+   `mlflow-YYYY-MM-DDTHHMMSSZ.sqlite.gz` to `/app/backups/`, uploads and
+   HEAD-verifies it under `BACKUP_MLFLOW_S3_PREFIX` (default `mlflow/`) when
+   `BACKUP_S3_BUCKET` is configured, and applies the same local rotation rules
+   to `mlflow-*.sqlite.gz`. Because it runs after Postgres finishes, an MLflow
+   failure never prevents Postgres from uploading to B2 or rotating.
 
 ### When db_backup_daily fails
 
@@ -50,6 +55,7 @@ fresh dump.
 | 2 | The dump is local but its upload to B2 failed | Check B2 (credentials in `.env`, endpoint, the B2 status page). Nothing else: the next run's rotation uploads this dump before it deletes it. |
 | 3 | The new dump is written and uploaded, but rotation kept an older dump it would have deleted | Each `KEPT <file> (…) — …` ERROR line says why. `HEAD … failed: …` (not a 404) or `the re-upload failed`: B2 was unreachable or refused — fix that, then trigger `db_backup_daily` again. `… is N bytes, the local file M`: the B2 copy differs and is never overwritten automatically — check the local file is a readable dump (`docker compose exec -T api pg_restore --list /app/backups/<file> > /dev/null && echo READABLE`); once a newer dump is confirmed in B2 (the listing below), delete the local file (`rm -v /opt/auspex/backups/<file>`) and trigger the DAG. `the delete failed`: fix the file's ownership (`ls -l /opt/auspex/backups`). |
 | 4 | `BACKUP_LOCAL_KEEP` or `BACKUP_LOCAL_RETENTION` is not a valid number (no dump was taken) | Fix the value in `.env`, recreate the api container (`export IMAGE_TAG=$(docker inspect betting-api --format '{{.Config.Image}}' \| cut -d: -f2) && docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ghcr.yml up -d --pull never api`), trigger the DAG. |
+| 5 | PostgreSQL backup, upload, and rotation succeeded, but the optional MLflow SQLite backup, upload, or rotation failed | Check `/mlflow/mlflow.db` exists inside `api` (`docker compose exec -T api ls -la /mlflow`), check B2 permissions/logs for the `mlflow/` prefix, then trigger `db_backup_daily` again. |
 
 A mistyped command-line flag in a manual run also exits 2, but argparse
 prints `usage:` first; the DAG passes no flags.
@@ -187,7 +193,11 @@ ls -t /opt/auspex/backups/betting_system-*.dump | head -1
 python3 - <<'PY'
 import boto3, os
 s3 = boto3.client("s3", endpoint_url=os.environ["BACKUP_S3_ENDPOINT_URL"])
-objs = s3.list_objects_v2(Bucket=os.environ["BACKUP_S3_BUCKET"], Prefix="postgres/").get("Contents", [])
+objs = [
+    o
+    for o in s3.list_objects_v2(Bucket=os.environ["BACKUP_S3_BUCKET"], Prefix="postgres/").get("Contents", [])
+    if o["Key"].endswith(".dump")
+]
 newest = max(objs, key=lambda o: o["LastModified"])
 print("downloading", newest["Key"], newest["Size"], "bytes")
 s3.download_file(os.environ["BACKUP_S3_BUCKET"], newest["Key"], "/tmp/" + newest["Key"].split("/")[-1])
