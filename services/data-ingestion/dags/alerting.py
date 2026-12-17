@@ -30,18 +30,30 @@ def notify_failure(context: dict) -> None:
     Telegram. Best-effort: any error here is swallowed (logged) so it
     can't break Airflow's own failure handling."""
     try:
-        if os.environ.get("ENABLE_TELEGRAM_NOTIFICATIONS", "false").lower() != "true":
-            return
-        token = os.environ.get("TELEGRAM_BOT_TOKEN")
-        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-        if not token or not chat_id:
-            logger.warning("Telegram not configured — Airflow failure alert skipped")
-            return
-
         ti = context.get("task_instance")
         dag = context.get("dag")
         dag_id = getattr(dag, "dag_id", None) or context.get("dag_id", "?")
         task_id = getattr(ti, "task_id", None) or context.get("task", "?")
+
+        if os.environ.get("ENABLE_TELEGRAM_NOTIFICATIONS", "false").lower() != "true":
+            logger.warning(
+                "Airflow failure alert skipped: ENABLE_TELEGRAM_NOTIFICATIONS is disabled (dag=%s task=%s)",
+                dag_id,
+                task_id,
+            )
+            return
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+        missing = [name for name, val in (("TELEGRAM_BOT_TOKEN", token), ("TELEGRAM_CHAT_ID", chat_id)) if not val]
+        if missing:
+            logger.error(
+                "Airflow failure alert cannot send: missing %s (dag=%s task=%s)",
+                ", ".join(missing),
+                dag_id,
+                task_id,
+            )
+            return
+
         run_id = context.get("run_id", "?")
         when = context.get("logical_date") or context.get("execution_date")
         exc = context.get("exception")

@@ -1,10 +1,12 @@
 """FastAPI application entry point"""
 
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
 
 from config import DEV_JWT_SECRET, jwt_secret_issue, settings
+from database import engine
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,9 +15,11 @@ from middleware.error_handler import error_handler_middleware
 from middleware.metrics import metrics_middleware
 from middleware.rate_limiter import RateLimitMiddleware
 from prometheus_client import make_asgi_app
+from redis import Redis
 from routes import accuracy, decisions, lottery, matches
 from routes import models as model_routes
 from routes import odds, predictions, races, recommendations, user, websocket
+from sqlalchemy import text
 
 # Configure logging
 logging.basicConfig(
@@ -121,7 +125,40 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
-# Health check
+READINESS_TIMEOUT_SECONDS = 2.0
+
+
+def _check_postgres() -> bool:
+    """Verify PostgreSQL connectivity with SELECT 1."""
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    return True
+
+
+def _check_redis() -> bool:
+    """Verify Redis connectivity with PING."""
+    client = Redis.from_url(
+        settings.REDIS_URL,
+        socket_connect_timeout=READINESS_TIMEOUT_SECONDS,
+        socket_timeout=READINESS_TIMEOUT_SECONDS,
+    )
+    try:
+        return bool(client.ping())
+    finally:
+        client.close()
+
+
+async def _run_check(name: str, fn) -> str:
+    """Run a blocking dependency check within READINESS_TIMEOUT_SECONDS."""
+    try:
+        ok = await asyncio.wait_for(asyncio.to_thread(fn), timeout=READINESS_TIMEOUT_SECONDS)
+        return "ok" if ok else "unavailable"
+    except Exception as exc:
+        logger.warning("Readiness check failed for %s: %s", name, type(exc).__name__)
+        return "unavailable"
+
+
+# Health check (liveness - fast, dependency-free)
 @app.get("/health", status_code=status.HTTP_200_OK)
 async def health_check():
     """Health check endpoint"""
@@ -130,6 +167,27 @@ async def health_check():
         "version": settings.API_VERSION,
         "timestamp": time.time(),
     }
+
+
+# Readiness check (verifies PostgreSQL and Redis)
+@app.get("/ready", status_code=status.HTTP_200_OK)
+async def readiness_check():
+    """Readiness check endpoint verifying Postgres and Redis connectivity"""
+    pg_status, redis_status = await asyncio.gather(
+        _run_check("postgres", _check_postgres),
+        _run_check("redis", _check_redis),
+    )
+    checks = {"postgres": pg_status, "redis": redis_status}
+    all_ok = pg_status == "ok" and redis_status == "ok"
+    payload = {
+        "status": "ready" if all_ok else "not_ready",
+        "checks": checks,
+        "timestamp": time.time(),
+    }
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
 
 
 # Root endpoint
@@ -141,4 +199,5 @@ async def root():
         "version": settings.API_VERSION,
         "docs": "/docs",
         "health": "/health",
+        "ready": "/ready",
     }

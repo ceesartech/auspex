@@ -40,10 +40,14 @@ dc logs --tail=200 api
 docker stats --no-stream api
 ```
 
-### 4. Health endpoint (from the host)
+### 4. Health and readiness endpoints (from the host)
 ```bash
-curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/health   # liveness (dependency-free)
+curl -s http://127.0.0.1:8000/ready    # readiness (verifies Postgres SELECT 1 + Redis PING)
 ```
+`/ready` returns HTTP `200` when both Postgres and Redis respond within 2s, or
+HTTP `503` with `{"status": "not_ready", "checks": {"postgres": ..., "redis": ...}}`
+when either is unavailable.
 
 ---
 
@@ -95,8 +99,8 @@ older tag is re-pulled from GHCR, which keeps every tag.)
 
 ## Prevention
 
-- Compose healthcheck on `/health` with `restart: unless-stopped`.
-- Backups (`OPERATIONS.md`) let you recover DB state if a bad migration is the cause.
+- Compose healthcheck on `/health` with `restart: unless-stopped`; use `/ready` for dependency-checked readiness probes.
+- Backups (`OPERATIONS.md`) let you recover DB state (and MLflow SQLite when `BACKUP_MLFLOW_DB_PATH` is set) if a bad migration is the cause.
 - Watch Grafana + Alertmanager (Telegram) for early memory/latency drift.
 
 ## Related Runbooks

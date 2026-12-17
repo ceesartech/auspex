@@ -31,6 +31,11 @@ at 02:00 UTC every day. The script:
    earlier wrapper's pre-write dump leaves the VM within hours: a reversal
    that needs a dump older than the newest 3 downloads it from B2 first
    (restore option b below, with that dump's key instead of the newest).
+4. Optionally, when `BACKUP_MLFLOW_DB_PATH` (or `--mlflow-db`) is set, takes
+   an online-safe snapshot of the MLflow SQLite database via
+   `sqlite3.Connection.backup()`, writes `mlflow-YYYY-MM-DDTHHMMSSZ.sqlite.gz`
+   to the backup directory, and uploads/HEAD-verifies it to B2 when
+   `BACKUP_S3_BUCKET` is configured.
 
 ### When db_backup_daily fails
 
@@ -257,6 +262,7 @@ If those counts roughly match prod, the backup is valid.
 ```bash
 docker compose restart api          # graceful restart
 docker compose up -d --force-recreate api  # full recreate (picks up new .env / mount changes)
+curl -sf http://127.0.0.1:8000/ready       # verify Postgres + Redis readiness (200 ok, 503 not_ready)
 ```
 
 ### Apply a new migration on prod

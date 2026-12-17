@@ -91,11 +91,15 @@ dags/db_backup.py.
 from __future__ import annotations
 
 import argparse
+import gzip
 import logging
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -159,6 +163,43 @@ def run_pg_dump(database_url: str, output_path: Path) -> None:
         raise RuntimeError(f"pg_dump exited {proc.returncode}:\n{tail}")
     size_mb = output_path.stat().st_size / (1024 * 1024)
     logger.info("pg_dump complete: %.1f MB", size_mb)
+
+
+def backup_mlflow_sqlite(mlflow_db_path: Path, output_gz_path: Path) -> None:
+    """Create a consistent online snapshot of an MLflow SQLite DB via
+    sqlite3.Connection.backup(), then gzip it to output_gz_path."""
+    if not mlflow_db_path.is_file():
+        raise FileNotFoundError(f"MLflow SQLite DB not found: {mlflow_db_path}")
+
+    fd, tmp_name = tempfile.mkstemp(dir=str(output_gz_path.parent), prefix=".mlflow-", suffix=".sqlite")
+    os.close(fd)
+    tmp_sqlite = Path(tmp_name)
+    src_conn = None
+    dst_conn = None
+    try:
+        src_conn = sqlite3.connect(str(mlflow_db_path), timeout=30.0)
+        dst_conn = sqlite3.connect(str(tmp_sqlite))
+        src_conn.backup(dst_conn)
+        dst_conn.close()
+        dst_conn = None
+        src_conn.close()
+        src_conn = None
+
+        with tmp_sqlite.open("rb") as f_in, gzip.open(output_gz_path, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        size_kb = output_gz_path.stat().st_size / 1024
+        logger.info("MLflow SQLite backup complete: %s (%.1f KB)", output_gz_path, size_kb)
+    except Exception:
+        if output_gz_path.exists():
+            output_gz_path.unlink()
+        raise
+    finally:
+        if dst_conn is not None:
+            dst_conn.close()
+        if src_conn is not None:
+            src_conn.close()
+        if tmp_sqlite.exists():
+            tmp_sqlite.unlink()
 
 
 def _derive_region(endpoint_url: Optional[str]) -> Optional[str]:
@@ -487,6 +528,11 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
         help="Local backup only; skip S3 upload even if configured.",
     )
     parser.add_argument(
+        "--mlflow-db",
+        default=os.environ.get("BACKUP_MLFLOW_DB_PATH", ""),
+        help="Optional path to MLflow SQLite DB (env BACKUP_MLFLOW_DB_PATH). Unset = skipped.",
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -525,6 +571,19 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
             local_path.unlink()
         return 1
 
+    mlflow_db_raw = (args.mlflow_db or "").strip()
+    mlflow_path: Optional[Path] = None
+    if mlflow_db_raw:
+        mlflow_filename = f"mlflow-{ts}.sqlite.gz"
+        mlflow_path = local_dir / mlflow_filename
+        try:
+            backup_mlflow_sqlite(Path(mlflow_db_raw), mlflow_path)
+        except Exception as e:
+            logger.error("Backup failed during MLflow SQLite backup: %s", e)
+            if mlflow_path.exists():
+                mlflow_path.unlink()
+            return 1
+
     # Upload to S3 if configured. Track failure so a broken OFFSITE
     # backup surfaces as a non-zero exit — otherwise the Airflow DAG
     # would show green while only the local copy exists, defeating the
@@ -543,6 +602,13 @@ def main(argv: Optional[list[str]] = None, now: Optional[datetime] = None) -> in
                 e,
             )
             s3_failed = True
+        if mlflow_path is not None:
+            mlflow_s3_key = s3_key_for(args.s3_prefix, mlflow_path.name)
+            try:
+                upload_to_s3(mlflow_path, args.s3_bucket, mlflow_s3_key, args.s3_endpoint_url)
+            except Exception as e:
+                logger.error("MLflow S3 upload FAILED (local snapshot retained): %s", e)
+                s3_failed = True
     elif args.s3_bucket:
         logger.warning(
             "--skip-upload: %s is not in B2 yet; a later run's rotation uploads it before deleting it.", filename
