@@ -531,22 +531,30 @@ services:
     image: prom/alertmanager:latest
     container_name: betting-alertmanager
     # prom/alertmanager is busybox-based (no envsubst/gettext). Alertmanager
-    # itself does NOT expand env vars in its config, so we sed the two Telegram
-    # placeholders in at startup, then exec the real binary. Placeholders are
-    # __TOKEN__-style (no `$`) to keep the compose escaping trivial.
+    # itself does NOT expand env vars in its config, so we sed the placeholders
+    # in at startup, then exec the real binary. Placeholders are __TOKEN__-style
+    # (no `$`) to keep the compose escaping trivial. When ONCALL_BOT_TOKEN is
+    # empty the oncall-bot webhook block is removed so Telegram keeps working.
     entrypoint:
       - /bin/sh
       - -c
       - |
         sed -e "s#__TELEGRAM_BOT_TOKEN__#$${TELEGRAM_BOT_TOKEN}#g" \
             -e "s#__TELEGRAM_CHAT_ID__#$${TELEGRAM_CHAT_ID}#g" \
+            -e "s#__ONCALL_BOT_WEBHOOK_URL__#$${ONCALL_BOT_WEBHOOK_URL}#g" \
+            -e "s#__ONCALL_BOT_TOKEN__#$${ONCALL_BOT_TOKEN}#g" \
             /etc/alertmanager/alertmanager.tmpl.yml > /tmp/alertmanager.yml
+        if [ -z "$${ONCALL_BOT_TOKEN}" ]; then
+          sed -i -e '/#__ONCALL_WEBHOOK_START__/,/#__ONCALL_WEBHOOK_END__/d' /tmp/alertmanager.yml
+        fi
         exec /bin/alertmanager \
           --config.file=/tmp/alertmanager.yml \
           --storage.path=/alertmanager
     environment:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - ONCALL_BOT_WEBHOOK_URL=${ONCALL_BOT_WEBHOOK_URL:-}
+      - ONCALL_BOT_TOKEN=${ONCALL_BOT_TOKEN:-}
     volumes:
       - ./monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.tmpl.yml:ro
       - alertmanager_data:/alertmanager

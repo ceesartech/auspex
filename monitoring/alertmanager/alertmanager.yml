@@ -8,12 +8,19 @@
 # One user, one channel: everything routes to Telegram. Warnings are grouped
 # and slow-repeated; criticals fire immediately and repeat every 15m until
 # resolved.
+#
+# The same notifications also go to the oncall-bot router as a webhook when
+# ONCALL_BOT_TOKEN is set; the container drops that block when it is not.
 
 global:
   resolve_timeout: 5m
+  # oncall-bot accepts an alert only when it names an allowed repository, so
+  # every notification from this deployment is tagged with the repo.
+  external_labels:
+    repo: ceesartech/auspex
 
 route:
-  receiver: telegram
+  receiver: ops
   group_by: ['alertname', 'component']
   group_wait: 30s
   group_interval: 5m
@@ -25,10 +32,10 @@ route:
       group_wait: 0s
       repeat_interval: 15m
       continue: false
-      receiver: telegram
+      receiver: ops
 
 receivers:
-  - name: telegram
+  - name: ops
     telegram_configs:
       - bot_token: '__TELEGRAM_BOT_TOKEN__'
         chat_id: __TELEGRAM_CHAT_ID__
@@ -42,6 +49,16 @@ receivers:
           {{ .Annotations.summary }}
           {{ .Annotations.description }}
           {{ end }}
+
+    #__ONCALL_WEBHOOK_START__
+    webhook_configs:
+      - url: __ONCALL_BOT_WEBHOOK_URL__
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials: __ONCALL_BOT_TOKEN__
+    #__ONCALL_WEBHOOK_END__
 
 inhibit_rules:
   # A critical alert for a component silences its warnings.
