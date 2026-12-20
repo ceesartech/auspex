@@ -54,7 +54,11 @@ def test_disk_space_warning_fires_below_20_percent_for_30m():
 
 def test_alertmanager_routes_the_warning_and_mutes_it_under_the_critical():
     am = load("monitoring/alertmanager/alertmanager.yml")
-    assert am["route"]["receiver"] == "telegram"  # warnings take the default route
+    assert am["route"]["receiver"] == "ops"  # warnings take the default route
+    ops = next(r for r in am["receivers"] if r["name"] == "ops")
+    webhook_urls = [w["url"] for w in ops["webhook_configs"]]
+    assert "https://oncall-bot-notifications.chijiokekechi.workers.dev/v1/sources/alertmanager" in webhook_urls
+    assert "__ONCALL_BOT_WEBHOOK_URL__" in webhook_urls
     assert all("DiskSpace" not in str(r.get("matchers")) for r in am["route"].get("routes", []))
     inhibits = am["inhibit_rules"]
     assert {

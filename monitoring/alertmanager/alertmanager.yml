@@ -9,8 +9,10 @@
 # and slow-repeated; criticals fire immediately and repeat every 15m until
 # resolved.
 #
-# The same notifications also go to the oncall-bot router as a webhook when
-# ONCALL_BOT_TOKEN is set; the container drops that block when it is not.
+# The same notifications also go to the production notification relay when
+# NOTIFICATION_RELAY_TOKEN is set, and to the oncall-bot triage router when
+# ONCALL_BOT_TOKEN is set. The container drops each webhook entry when its
+# token is empty.
 
 global:
   resolve_timeout: 5m
@@ -50,15 +52,23 @@ receivers:
           {{ .Annotations.description }}
           {{ end }}
 
-    #__ONCALL_WEBHOOK_START__
     webhook_configs:
+      #__NOTIFICATION_RELAY_START__
+      - url: https://oncall-bot-notifications.chijiokekechi.workers.dev/v1/sources/alertmanager
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials: __NOTIFICATION_RELAY_TOKEN__
+      #__NOTIFICATION_RELAY_END__
+      #__ONCALL_WEBHOOK_START__
       - url: __ONCALL_BOT_WEBHOOK_URL__
         send_resolved: true
         http_config:
           authorization:
             type: Bearer
             credentials: __ONCALL_BOT_TOKEN__
-    #__ONCALL_WEBHOOK_END__
+      #__ONCALL_WEBHOOK_END__
 
 inhibit_rules:
   # A critical alert for a component silences its warnings.

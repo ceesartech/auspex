@@ -533,19 +533,26 @@ services:
     # prom/alertmanager is busybox-based (no envsubst/gettext). Alertmanager
     # itself does NOT expand env vars in its config, so we sed the placeholders
     # in at startup, then exec the real binary. Placeholders are __TOKEN__-style
-    # (no `$`) to keep the compose escaping trivial. When ONCALL_BOT_TOKEN is
-    # empty the oncall-bot webhook block is removed so Telegram keeps working.
+    # (no `$`) to keep the compose escaping trivial. Each optional webhook entry
+    # is removed when its token is empty so Telegram keeps working.
     entrypoint:
       - /bin/sh
       - -c
       - |
         sed -e "s#__TELEGRAM_BOT_TOKEN__#$${TELEGRAM_BOT_TOKEN}#g" \
             -e "s#__TELEGRAM_CHAT_ID__#$${TELEGRAM_CHAT_ID}#g" \
+            -e "s#__NOTIFICATION_RELAY_TOKEN__#$${NOTIFICATION_RELAY_TOKEN}#g" \
             -e "s#__ONCALL_BOT_WEBHOOK_URL__#$${ONCALL_BOT_WEBHOOK_URL}#g" \
             -e "s#__ONCALL_BOT_TOKEN__#$${ONCALL_BOT_TOKEN}#g" \
             /etc/alertmanager/alertmanager.tmpl.yml > /tmp/alertmanager.yml
+        if [ -z "$${NOTIFICATION_RELAY_TOKEN}" ]; then
+          sed -i -e '/#__NOTIFICATION_RELAY_START__/,/#__NOTIFICATION_RELAY_END__/d' /tmp/alertmanager.yml
+        fi
         if [ -z "$${ONCALL_BOT_TOKEN}" ]; then
           sed -i -e '/#__ONCALL_WEBHOOK_START__/,/#__ONCALL_WEBHOOK_END__/d' /tmp/alertmanager.yml
+        fi
+        if [ -z "$${NOTIFICATION_RELAY_TOKEN}" ] && [ -z "$${ONCALL_BOT_TOKEN}" ]; then
+          sed -i 's/^    webhook_configs:$/    webhook_configs: []/' /tmp/alertmanager.yml
         fi
         exec /bin/alertmanager \
           --config.file=/tmp/alertmanager.yml \
@@ -553,6 +560,7 @@ services:
     environment:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - NOTIFICATION_RELAY_TOKEN=${NOTIFICATION_RELAY_TOKEN:-}
       - ONCALL_BOT_WEBHOOK_URL=${ONCALL_BOT_WEBHOOK_URL:-}
       - ONCALL_BOT_TOKEN=${ONCALL_BOT_TOKEN:-}
     volumes:
